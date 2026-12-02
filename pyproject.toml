@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "phantxm"
+version = "0.1.0"
+description = "a homomorphic compiler to run any LLM encrypted"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.5",
+    "transformers>=4.57.0",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.27",
+    "accelerate>=1.0",
+    "click>=8.1",
+    "rich>=13.7",
+    "websockets>=13.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "maturin>=1.7",
+]
+
+[project.urls]
+Homepage = "https://artifacts.jklo.dev/phantxm"
+Paper = "https://artifacts.jklo.dev/phantxm.pdf"
+Repository = "https://github.com/numinousmuses/phantxm"
+
+[project.scripts]
+phantxm = "phantxm.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["phantxm"]

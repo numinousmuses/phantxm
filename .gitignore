@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+dist/
+build/
+target/
+.pytest_cache/
+*.safetensors
+*.bin
+*.pt
+*.pkg
+artifacts/
+bundles/
+.DS_Store
+*.so
+*.dylib
