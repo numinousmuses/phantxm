@@ -354,6 +354,172 @@ def bench_non_colocated_wan_speculative(
     return out
 
 
+def _rss_mb() -> float:
+    import resource
+    import sys
+
+    try:
+        for ln in Path("/proc/self/status").read_text().splitlines():
+            if ln.startswith("VmRSS:"):
+                return round(int(ln.split()[1]) / 1024.0, 1)
+    except Exception:
+        pass
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(ru / (1024.0 * 1024.0) if sys.platform == "darwin" else ru / 1024.0, 1)
+
+
+def _run_isolated_cpu_client_worker(
+    model_id: str,
+    bundle_dir: str,
+    draft_model_id: str,
+    port: int,
+) -> dict:
+    """Runs strictly inside a `CUDA_VISIBLE_DEVICES=''` subprocess with ZERO GPU access."""
+    import gc
+    import os
+    import sys
+    from phantxm.runtime.transport import WebSocketTransport
+
+    assert not torch.cuda.is_available(), "Client process must have ZERO GPU access!"
+    n_threads = min(16, os.cpu_count() or 8)
+    torch.set_num_threads(n_threads)
+
+    rss_base = _rss_mb()
+    cli_disk_mb = round((Path(bundle_dir) / "client_weights.safetensors").stat().st_size / (1024 * 1024), 1)
+    raw_cfg = json.loads((Path(bundle_dir) / "config.json").read_text())
+    is_tied = bool(raw_cfg.get("tie_word_embeddings", raw_cfg.get("text_config", {}).get("tie_word_embeddings", False)))
+
+    ws = WebSocketTransport(f"ws://127.0.0.1:{port}/ws", artificial_rtt_ms=0.1)
+    try:
+        # 1. Zero-linear client (`local_lm_head=False`: even lm_head evaluated encrypted on server!)
+        client_enc_lm = PhantxmClient(
+            bundle_dir, ws, device="cpu", dtype=torch.bfloat16,
+            preset="2limb", scheme="bsgs", moe_mode="routed", local_lm_head=False,
+        )
+        rss_skeleton = _rss_mb()
+        prompt_ar = _format_prompt(
+            client_enc_lm.tokenizer,
+            "Explain in one sentence why homomorphic encryption keeps data private.",
+        )
+        _, _ = client_enc_lm.generate(prompt_ar, max_new_tokens=2)
+        ws.artificial_rtt_ms = 0.1
+        ws.bytes_up = ws.bytes_down = ws.rpc_count = 0
+        client_enc_lm.stats["client_enc_ms"] = client_enc_lm.stats["client_dec_ms"] = client_enc_lm.stats["server_ms"] = 0.0
+        txt_enc_lm, met_enc_lm = client_enc_lm.generate(prompt_ar, max_new_tokens=16)
+        enc_lm_loopback_tok_s = round(met_enc_lm["tok_per_s"], 2)
+        print(f"[ISO-CPU enc-lm_head 0.1ms] tok/s={enc_lm_loopback_tok_s} text={txt_enc_lm!r}", file=sys.stderr, flush=True)
+        del client_enc_lm
+        gc.collect()
+
+        # 2. Client using tied input embedding (`local_lm_head=is_tied`, 0 extra MB when tied) across RTTs
+        client = PhantxmClient(
+            bundle_dir, ws, device="cpu", dtype=torch.bfloat16,
+            preset="2limb", scheme="bsgs", moe_mode="routed", local_lm_head=is_tied,
+        )
+        _, _ = client.generate(prompt_ar, max_new_tokens=2)
+
+        ar_by_rtt = {}
+        for rtt in (0.1, 1.0, 5.0):
+            ws.artificial_rtt_ms = rtt
+            ws.bytes_up = ws.bytes_down = ws.rpc_count = 0
+            ws.server_ms_total = ws.net_ms_total = 0.0
+            client.stats["client_enc_ms"] = client.stats["client_dec_ms"] = client.stats["server_ms"] = 0.0
+            n_gen = 16 if rtt <= 1.0 else 8
+            txt, met = client.generate(prompt_ar, max_new_tokens=n_gen)
+            steps_tot = n_gen + 1
+            ar_by_rtt[f"{rtt}ms"] = {
+                "generated_tokens": met["generated_tokens"],
+                "wall_tok_per_s": round(met["tok_per_s"], 2),
+                "ttft_s": round(met["ttft_s"], 3),
+                "client_enc_ms_per_step": round(client.stats["client_enc_ms"] / steps_tot, 1),
+                "client_dec_ms_per_step": round(client.stats["client_dec_ms"] / steps_tot, 1),
+                "server_ms_per_step": round(client.stats["server_ms"] / steps_tot, 1),
+                "ws_rpcs_per_step": round(ws.rpc_count / steps_tot, 1),
+                "ws_up_mb_per_step": round(ws.bytes_up / (1024 * 1024) / steps_tot, 2),
+                "ws_down_modsw_mb_per_step": round(ws.bytes_down / (1024 * 1024) / steps_tot, 2),
+                "sample_text": txt if rtt == 0.1 else "",
+            }
+            print(f"[ISO-CPU AR rtt={rtt}ms] {ar_by_rtt[f'{rtt}ms']}", file=sys.stderr, flush=True)
+
+        # 3. Load local speculative drafter STRICTLY on CPU (bfloat16) inside this zero-GPU process!
+        seen_c = set()
+        skel_param_mb = round(
+            sum(
+                p.numel() * p.element_size()
+                for p in client.model.parameters()
+                if p.data_ptr() not in seen_c and not seen_c.add(p.data_ptr())
+            )
+            / (1024 * 1024),
+            1,
+        )
+        draft_m = _load_text_causallm(draft_model_id, device="cpu", dtype=torch.bfloat16)
+        seen_d = set()
+        draft_param_mb = round(
+            sum(
+                p.numel() * p.element_size()
+                for p in draft_m.parameters()
+                if p.data_ptr() not in seen_d and not seen_d.add(p.data_ptr())
+            )
+            / (1024 * 1024),
+            1,
+        )
+        rss_with_drafter = _rss_mb()
+
+        spec_ws = SpeculativeEncryptedGenerator(
+            client=client, draft_model_id_or_module=draft_m,
+            draft_k=5, draft_device="cpu", draft_dtype=torch.bfloat16,
+        )
+        p_spec = _format_prompt(
+            client.tokenizer,
+            "Write a clean Python function `merge_intervals(intervals: list[list[int]]) -> list[list[int]]`.",
+        )
+        spec_by_rtt = {}
+        for rtt in (0.1, 1.0, 5.0, 10.0, 20.0):
+            ws.artificial_rtt_ms = rtt
+            ws.bytes_up = ws.bytes_down = ws.rpc_count = 0
+            ws.server_ms_total = ws.net_ms_total = 0.0
+            client.stats["client_enc_ms"] = client.stats["client_dec_ms"] = client.stats["server_ms"] = 0.0
+            s_ids, s_met = spec_ws.generate(prompt=p_spec, max_new_tokens=48)
+            v_steps = max(1, s_met["verify_steps"])
+            spec_by_rtt[f"{rtt}ms"] = {
+                "generated_tokens": len(s_ids),
+                "verify_steps": s_met["verify_steps"],
+                "avg_tokens_per_step": round(len(s_ids) / v_steps, 2),
+                "accept_rate_pct": round(s_met["accept_rate"] * 100.0, 1),
+                "wall_tok_per_s": round(s_met["tok_per_s"], 2),
+                "draft_s_total": round(s_met.get("draft_s", 0.0), 2),
+                "verify_s_total": round(s_met.get("verify_s", 0.0), 2),
+                "client_enc_ms_per_step": round(client.stats["client_enc_ms"] / (v_steps + 1), 1),
+                "client_dec_ms_per_step": round(client.stats["client_dec_ms"] / (v_steps + 1), 1),
+                "server_ms_per_step": round(client.stats["server_ms"] / (v_steps + 1), 1),
+                "ws_rpcs": ws.rpc_count,
+                "ws_up_mb": round(ws.bytes_up / (1024 * 1024), 2),
+                "ws_down_modsw_mb": round(ws.bytes_down / (1024 * 1024), 2),
+            }
+            print(f"[ISO-CPU SPEC K=5 rtt={rtt}ms] {spec_by_rtt[f'{rtt}ms']}", file=sys.stderr, flush=True)
+
+        return {
+            "model_id": model_id,
+            "draft_model_id": draft_model_id,
+            "isolated_cpu_client_cuda_visible": torch.cuda.is_available(),
+            "cpu_threads": n_threads,
+            "tie_word_embeddings": is_tied,
+            "client_weights_disk_mb": cli_disk_mb,
+            "skeleton_bf16_tensor_mb": skel_param_mb,
+            "drafter_bf16_tensor_mb": draft_param_mb,
+            "rss_python_base_mb": rss_base,
+            "rss_client_skeleton_mb": rss_skeleton,
+            "rss_client_with_drafter_mb": rss_with_drafter,
+            "generated_text": txt_enc_lm,
+            "loopback_ws_encrypted_lm_head_tok_s": enc_lm_loopback_tok_s,
+            "loopback_ws_tok_s": ar_by_rtt["0.1ms"]["wall_tok_per_s"],
+            "ar_b1_by_rtt": ar_by_rtt,
+            "spec_k5_cpu_drafter_by_rtt": spec_by_rtt,
+        }
+    finally:
+        ws.close()
+
+
 def bench_live_two_process_websocket(
     model_id: str = "LiquidAI/LFM2-8B-A1B",
     draft_model_id: str = "LiquidAI/LFM2-1.2B",
@@ -363,8 +529,8 @@ def bench_live_two_process_websocket(
     """Physically isolated two-OS-process E2E WebSocket benchmark (CPU-only client <-> GPU uvicorn server).
 
     - Process 1 (GPU server): `uvicorn` serving `create_fastapi_app(..., scheme='bsgs', downlink_modswitch=True)`
-    - Process 2 (CPU-only client, `CUDA_VISIBLE_DEVICES=''`): holds secret key in isolated address space,
-      talks binary WebSocket (`OP_LINEAR_RPC` + `OP_MOE_RPC` + 30KB/CT 1-limb modswitch) over `ws://127.0.0.1`.
+    - Process 2 (CPU-only client, `CUDA_VISIBLE_DEVICES=''`): holds secret key + local CPU drafter in isolated
+      address space, talks binary WebSocket (`OP_LINEAR_RPC` + `OP_MOE_RPC` + 30KB/CT 1-limb modswitch) over `ws://127.0.0.1`.
     """
     import os
     import subprocess
@@ -377,7 +543,7 @@ def bench_live_two_process_websocket(
     srv_code = (
         "import uvicorn; from phantxm.runtime.server import create_fastapi_app; "
         f"app = create_fastapi_app({bundle_dir!r}, backend='cuda', preset='2limb', "
-        "scheme='bsgs', downlink_modswitch=True, cache_lm_head=False, pre_ntt_budget_gb=18.0); "
+        "scheme='bsgs', downlink_modswitch=True, cache_lm_head=True, pre_ntt_budget_gb=68.0); "
         f"uvicorn.run(app, host='127.0.0.1', port={port}, ws_max_size=256*1024*1024, log_level='warning')"
     )
     srv_proc = subprocess.Popen([sys.executable, "-c", srv_code])
@@ -397,75 +563,28 @@ def bench_live_two_process_websocket(
         if not ready:
             raise RuntimeError("Timed out waiting for isolated Phantxm uvicorn server")
 
-        # Subprocess 2: STRICT `CUDA_VISIBLE_DEVICES=""` CPU-only client!
-        cli_code = f"""
-import json, os, torch
-assert not torch.cuda.is_available(), "Client process must have ZERO GPU access!"
-from phantxm.runtime.transport import WebSocketTransport
-from phantxm.runtime.client import PhantxmClient
-from phantxm.bench_e2e import _format_prompt
-
-ws = WebSocketTransport("ws://127.0.0.1:{port}/ws", artificial_rtt_ms=0.0)
-client = PhantxmClient({bundle_dir!r}, ws, device="cpu", dtype=torch.float32, preset="2limb", scheme="bsgs", moe_mode="routed", local_lm_head=True)
-prompt = _format_prompt(client.tokenizer, "Explain in one sentence why homomorphic encryption keeps data private.")
-ws.bytes_up = ws.bytes_down = ws.rpc_count = 0
-txt, met = client.generate(prompt, max_new_tokens=16)
-res = {{
-    "isolated_cpu_client_cuda_visible": torch.cuda.is_available(),
-    "generated_text": txt,
-    "generated_tokens": met["generated_tokens"],
-    "loopback_ws_tok_s": round(met["tok_per_s"], 2),
-    "ws_rpcs_total": ws.rpc_count,
-    "ws_bytes_up_mb": round(ws.bytes_up / (1024 * 1024), 2),
-    "ws_bytes_down_modswitched_mb": round(ws.bytes_down / (1024 * 1024), 2),
-}}
-ws.close()
-print("ISOLATED_WS_JSON:" + json.dumps(res))
-"""
+        cli_cmd = (
+            "import json; from phantxm.bench_paper import _run_isolated_cpu_client_worker; "
+            f"r = _run_isolated_cpu_client_worker({model_id!r}, {bundle_dir!r}, {draft_model_id!r}, {port}); "
+            "print('ISOLATED_WS_JSON:' + json.dumps(r), flush=True)"
+        )
         env_cpu = dict(os.environ)
         env_cpu["CUDA_VISIBLE_DEVICES"] = ""
         out_cp = subprocess.run(
-            [sys.executable, "-c", cli_code], env=env_cpu, capture_output=True, text=True, check=True
+            [sys.executable, "-c", cli_cmd], env=env_cpu, capture_output=True, text=True
         )
+        if out_cp.stderr:
+            print(out_cp.stderr, flush=True)
+        if out_cp.returncode != 0:
+            raise RuntimeError(
+                f"Isolated CPU client failed (rc={out_cp.returncode}):\n{out_cp.stdout}\n{out_cp.stderr}"
+            )
         iso_res = {}
         for line in out_cp.stdout.splitlines():
             if line.startswith("ISOLATED_WS_JSON:"):
                 iso_res = json.loads(line[len("ISOLATED_WS_JSON:") :])
 
-        # Also run live WebSocket + Speculative K=10 over 5ms metro RTT!
-        from phantxm.runtime.transport import WebSocketTransport
-
-        ws_metro = WebSocketTransport(f"ws://127.0.0.1:{port}/ws", artificial_rtt_ms=5.0)
-        try:
-            cli_metro = PhantxmClient(
-                bundle_dir, ws_metro, device="cpu", dtype=torch.float32,
-                preset="2limb", scheme="bsgs", moe_mode="routed", local_lm_head=True,
-            )
-            draft_m = _load_text_causallm(draft_model_id, device="cuda:0", dtype=torch.bfloat16)
-            spec_ws = SpeculativeEncryptedGenerator(
-                client=cli_metro, draft_model_id_or_module=draft_m,
-                draft_k=10, draft_device="cuda:0", draft_dtype=torch.bfloat16,
-            )
-            p_fmt = _format_prompt(
-                cli_metro.tokenizer,
-                "Write a clean Python function `merge_intervals(intervals: list[list[int]]) -> list[list[int]]`.",
-            )
-            ws_metro.bytes_up = ws_metro.bytes_down = ws_metro.rpc_count = 0
-            s_ids, s_met = spec_ws.generate(prompt=p_fmt, max_new_tokens=48)
-            iso_res["live_ws_5ms_metro_spec_K10"] = {
-                "generated_tokens": len(s_ids),
-                "verify_steps": s_met["verify_steps"],
-                "accept_rate_pct": round(s_met["accept_rate"] * 100.0, 1),
-                "wall_tok_per_s": round(s_met["tok_per_s"], 2),
-                "ws_rpcs": ws_metro.rpc_count,
-                "ws_up_mb": round(ws_metro.bytes_up / (1024 * 1024), 2),
-                "ws_down_modsw_mb": round(ws_metro.bytes_down / (1024 * 1024), 2),
-            }
-            del draft_m, spec_ws, cli_metro
-        finally:
-            ws_metro.close()
-
-        print(f"[ISOLATED 2-PROCESS WEBSOCKET] {iso_res}")
+        print(f"[ISOLATED 2-PROCESS WEBSOCKET] {json.dumps(iso_res, indent=2)}", flush=True)
         return iso_res
     finally:
         srv_proc.terminate()

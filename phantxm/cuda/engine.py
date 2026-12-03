@@ -27,7 +27,7 @@ def get_cuda_ext(num_q: int = 3):
     if num_q not in _CUDA_MODS:
         if num_q == 2:
             src = Path(__file__).parent / "kernels_2limb.cu"
-            name = "phantxm_cuda_kernels_2limb_v11"
+            name = "phantxm_cuda_kernels_2limb_v12"
         else:
             src = Path(__file__).parent / "kernels.cu"
             name = "phantxm_cuda_kernels_v6"
@@ -125,6 +125,14 @@ class CUDABSGSEngine:
             self.p_inv_mod_q_shoup = torch.tensor(p_inv_s_arr.view(np.int32), dtype=torch.int32, device=self.device)
             self.t_inv_mod_p = int(self.p.t_inv_mod_p)
             self.t_inv_mod_p_shoup = int(_shoup(self.t_inv_mod_p, self.p.p_prime))
+            if self.num_q == 2:
+                q0_i, q1_i = int(self.p.q_primes[0]), int(self.p.q_primes[1])
+                self.t_inv_q1 = pow(int(self.p.t) % q1_i, -1, q1_i)
+                self.t_inv_q1_shoup = int(_shoup(self.t_inv_q1, q1_i))
+                self.q1_inv_q0 = pow(q1_i % q0_i, -1, q0_i)
+                self.q1_inv_q0_shoup = int(_shoup(self.q1_inv_q0, q0_i))
+            else:
+                self.t_inv_q1 = self.t_inv_q1_shoup = self.q1_inv_q0 = self.q1_inv_q0_shoup = 0
 
             # Canonical ordering of all 158 single-hoist Galois keys
             baby_steps = list(range(1, self.p.baby_steps))
@@ -323,6 +331,7 @@ class CUDABSGSEngine:
             self._pin_in: dict[int, torch.Tensor] = {}
             self._pin_out0: dict[int, torch.Tensor] = {}
             self._pin_out1: dict[int, torch.Tensor] = {}
+            self._pin_ms1: dict[int, torch.Tensor] = {}
 
     def _lift_packed(self, same_i8: torch.Tensor, cross_i8: Optional[torch.Tensor]) -> tuple:
         if self.num_q == 2:
@@ -403,6 +412,25 @@ class CUDABSGSEngine:
             c1_d = self.ext.expand_seeds_chacha20_q(s_d)
             return self._matmul_tensors(gk_b, gk_a, op_id, n_tokens, n_out, n_in, c0_d, c1_d)
 
+    def _pack_modswitch_1limb_gpu(self, y_c0: torch.Tensor, y_c1: torch.Tensor) -> bytes:
+        import struct
+
+        B_out = int(y_c0.shape[0])
+        packed_g = self.ext.modswitch_pack_1limb(
+            y_c0, y_c1,
+            self.psi_br_qp, self.psi_br_shoup_qp,
+            self.psi_inv_br_qp, self.psi_inv_br_shoup_qp,
+            self.n_inv_qp, self.n_inv_shoup_qp,
+            self.t_inv_q1, self.t_inv_q1_shoup,
+            self.q1_inv_q0, self.q1_inv_q0_shoup,
+        )
+        p_ms = self._pin_ms1.get(B_out)
+        if p_ms is None:
+            p_ms = torch.empty((2 * B_out, 15360), dtype=torch.uint8, pin_memory=True)
+            self._pin_ms1[B_out] = p_ms
+        p_ms.copy_(packed_g, non_blocking=False)
+        return struct.pack("<I", B_out | 0x80000000) + p_ms.numpy().tobytes()
+
     @torch.no_grad()
     def matmul_batch_seeded(
         self,
@@ -411,22 +439,18 @@ class CUDABSGSEngine:
         n_tokens: int,
         seeds_np: np.ndarray,
         c0_in_np: np.ndarray,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        op = self.ops[op_id]
-        p = self.p
-        n_out = (op.out_features + p.N - 1) // p.N
-        n_in = (op.in_features + p.N - 1) // p.N
-        gk_b, gk_a = self.session_gks[session_id]
-
+        modswitch_1limb: bool = False,
+    ):
         with torch.cuda.device(self.device):
             B_in = c0_in_np.shape[0]
             pin_c0 = self._get_pin(self._pin_in, B_in)
             np.copyto(pin_c0.numpy().view(np.uint32), c0_in_np)
             seeds_gpu = torch.from_numpy(np.array(seeds_np, dtype=np.uint8, copy=True)).to(self.device, non_blocking=True)
             c0_gpu = pin_c0.to(self.device, non_blocking=True)
-            c1_gpu = self.ext.expand_seeds_chacha20_q(seeds_gpu)
 
-            y_c0, y_c1 = self._matmul_tensors(gk_b, gk_a, op_id, n_tokens, n_out, n_in, c0_gpu, c1_gpu)
+            y_c0, y_c1 = self.matmul_tensors_direct(session_id, op_id, n_tokens, seeds_gpu, c0_gpu)
+            if modswitch_1limb and self.num_q == 2:
+                return self._pack_modswitch_1limb_gpu(y_c0, y_c1)
             B_out = y_c0.shape[0]
             pout0 = self._get_pin(self._pin_out0, B_out)
             pout1 = self._get_pin(self._pin_out1, B_out)
@@ -573,7 +597,8 @@ class CUDABSGSEngine:
         expert_pool: Optional[List[int]],
         seeds_np: np.ndarray,
         c0_in_np: np.ndarray,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+        modswitch_1limb: bool = False,
+    ):
         with torch.cuda.device(self.device):
             B_in = c0_in_np.shape[0]
             pin_c0 = self._get_pin(self._pin_in, B_in)
@@ -581,6 +606,8 @@ class CUDABSGSEngine:
             seeds_gpu = torch.from_numpy(np.array(seeds_np, dtype=np.uint8, copy=True)).to(self.device, non_blocking=True)
             c0_gpu = pin_c0.to(self.device, non_blocking=True)
             y_c0, y_c1 = self.moe_matmul_direct(session_id, moe_id, is_down, n_tokens, expert_pool, seeds_gpu, c0_gpu)
+            if modswitch_1limb and self.num_q == 2:
+                return self._pack_modswitch_1limb_gpu(y_c0, y_c1)
             B_out = y_c0.shape[0]
             pout0 = self._get_pin(self._pin_out0, B_out)
             pout1 = self._get_pin(self._pin_out1, B_out)

@@ -1,6 +1,6 @@
 # phantxm
 
-**A homomorphic compiler and CUDA runtime to run any LLM encrypted.**
+**A homomorphic compiler to run any LLM e2e encrypted.**
 
 **[Interactive Research Post](https://artifacts.jklo.dev/phantxm)** · **[Technical Report (PDF)](https://artifacts.jklo.dev/phantxm.pdf)**
 
@@ -65,9 +65,9 @@ Every MoE model below was verified to produce **character-for-character identica
 ## Verified Benchmarks (NVIDIA H100 / H200)
 
 > **Measurement notes:**
-> - All decode speeds in Tables 1 & 2 are **single-stream (`batch_size = 1` live user streaming one response)**, measured end-to-end with verified coherent decrypted text over zero-copy GPU ciphertext channels (`DirectGPUCipherTransport`). See **Network Bandwidth & WAN Proof** below for wire-serialized latency and MB/token.
-> - **Cheetah `v4` (`scheme="cheetah"`):** `N = 4096`, 2-limb 60-bit `Q`, `t = 2²⁴` (**full `W8A8`**, zero overflow), **>220-bit post-quantum security**, **`0.00 MB` Galois keys**, `2–16 ms` keygen, zero rotations, zero server NTTs, 1× Pre-NTT weight density.
-> - **BSGS `v11` (`scheme="bsgs"`):** `N = 4096`, 2-limb 60-bit `Q` + 31-bit `P`, **>150-bit post-quantum security**, `14.82 MB` Galois keys, `~0.4 s` keygen, **15×–30× smaller wire traffic per token** than Cheetah.
+> - All decode speeds in Tables 1 & 2 are **single-stream (`batch_size = 1` live user streaming one response)**, measured end-to-end with verified coherent decrypted text using a **co-located GPU enclave client** over zero-copy GPU ciphertext channels (`DirectGPUCipherTransport`). See **Physically Isolated Two-Process WebSocket Proof** and **Live Cross-Internet Proof** below for strictly CPU-only (`CUDA_VISIBLE_DEVICES=""`) and physical Apple M5 Pro MacBook client speeds.
+> - **Cheetah `v4` (`scheme="cheetah"`):** `N = 4096`, 2-limb 60-bit `Q`, `t = 2²⁴` (**full `W8A8`**, zero overflow), **>220-bit post-quantum security**, **`0.00 MB` Galois keys**, `0.4–16 ms` keygen, zero rotations, zero server NTTs, 1× Pre-NTT weight density.
+> - **BSGS `v12` (`scheme="bsgs"`):** `N = 4096`, 2-limb 60-bit `Q` + 31-bit `P`, **>150-bit post-quantum security**, `14.82 MB` Galois keys, `~0.4 s` keygen, GPU-fused `30 KB/CT` 1-limb downlink modulus switching (**15×–30× smaller wire traffic per token** than Cheetah).
 
 ### 1. Mixture-of-Experts (MoE) Models
 
@@ -88,7 +88,7 @@ Every MoE model below was verified to produce **character-for-character identica
 
 | System / Model | Hardware | Crypto / Mode | Single-Stream Decode | TTFT | Eval Keys | Client `nn.Linear`s |
 | :--- | :--- | :--- | --: | --: | --: | --: |
-| *Best Non-Interactive FHE Baseline (custom poly 8B)* | **8× NVIDIA B200** | Pure FHE | 1.70 tok/s | 4.80 s | ~45 GiB | 0 |
+| *Best Non-Interactive FHE Baseline (Bel-0, custom poly 8B, 513-tok / 128-prompt cap)* | **8× NVIDIA B200** | Pure FHE | 1.70 tok/s | 4.80 s | ~45 GiB | 0 |
 | **phantxm (`Qwen/Qwen3.5-4B`, 32L, encrypted 248K `lm_head`)** | **1× H100 80GB** | **Cheetah `v4` (`W8A8`, 100% Pre-NTT, AR)** | **29.45 tok/s** *(33.54 step)* | **0.24 s** | **0.00 MB** | **0** |
 | **phantxm (`Qwen/Qwen3.5-9B`, 32L, encrypted 248K `lm_head`)** | **1× H100 80GB** | **Cheetah `v4` (`W8A8`, 100% Pre-NTT, AR)** | **20.04 tok/s** *(24.87 step)* | **0.54 s** | **0.00 MB** | **0** |
 | **phantxm (`meta-models/Muse-Glimmer-30B`, 30B, 52L)** | **4× H200** | BSGS `v11` (100% Pre-NTT, AR) | **4.50 tok/s** | **0.80 s** | 14.82 MB | **0** |
@@ -169,7 +169,10 @@ Caching a shared system prompt or document prefix snapshots the client's local K
 | **`Qwen/Qwen3.5-9B`** | 7.57 GB | 59.1 GB | **1.95 GB** | **0** *(100% encrypted, incl. 248K `lm_head`)* | 129 |
 | **`meta-models/Muse-Glimmer-30B`** | 25.28 GB | ~237 GB | **2.71 GB** | **0** *(100% encrypted, incl. `lm_head`)* | 213 |
 
-*Client hardware notes:* The client runs either on a lightweight local GPU (for `20–35 tok/s` Cheetah) or on CPU/Apple Silicon via our native Rust `phantxm_native` extension (for BSGS WAN clients). Memory overhead beyond `Client Weights` is just standard KV/DeltaNet cache (~50–300 MB per 8K context).
+*Client hardware & memory notes:*
+- **Without a local drafter (co-located / `B=1` AR):** Client holds deduplicated BF16 `Client Weights` (`259 MB` on `LFM2-8B-A1B`, `1.21 GB` on `Qwen3.5-4B`, up to `2.50 GB` on 30B) + standard KV/DeltaNet cache (`~50–300 MB` per 8K context).
+- **With a local `0.8B–2B` speculative drafter over WAN:** Adds **`+1.44 GB`** (`Qwen3.5-0.8B` FP16/BF16), **`+2.23 GB`** (`LFM2-1.2B` BF16), up to **`+4.0 GB`** in BF16 (or `~0.5–1.2 GB` INT4-quantized) on the client (`2.65 GB` total model tensors for `Qwen3.5-4B + 0.8B`; `2.49 GB` total for `LFM2-8B + 1.2B`).
+- **Client compute:** Runs either on a lightweight co-located GPU enclave (for `20–35 tok/s` Cheetah) or strictly on CPU / Apple Silicon via our multi-core SIMD Rust `phantxm_native` extension (Shoup NTTs, `m + t·e` 1-NTT encryption, 1-limb modswitch unpacking, and L1-resident SIMD Gated DeltaNet).
 
 ### Choosing Cheetah vs. BSGS: Ciphertext Traffic & Network RTT (Measured)
 
@@ -183,25 +186,31 @@ Because **Cheetah** coefficient-packs tiles (`h_w` rows per ciphertext) while **
 | **`Muse-Glimmer-30B`** | **21.4 / 75.7 MB** | 1,142 / 3,343 MB | **BSGS** for WAN; **Cheetah** for LAN / Co-located GPU |
 
 - **Critical WAN latency reality & non-colocated scaling (Measured on `1× H100`):** Every unbatched token executes **97–198 sequential encrypted RPC round-trips** (after `OP_BATCH_RPC` fuses parallel `shared_expert` + `MoE` branches from `245 → 165` RTTs on `Qwen3.6-35B` and `296 → 198` on `Flint 37B`).
-  - **Co-located / Trusted Enclave (`0.1 ms` RTT, 100 Gbps):** Network overhead is negligible — achieves **`20.51–34.89 tok/s`** (`LFM2-8B`), **`20.04–30.28 tok/s`** (`Qwen3.5-9B`), and **`12.99–17.59 tok/s`** (`Qwen3.6-35B`).
-  - **Non-Colocated WAN (`1 ms` to `20 ms` RTT) with Speculative Drafting + `30 KB/CT` 1-Limb BGV Downlink Modulus Switching (`2.13×` smaller responses, `0` slot error):**
+  - **Co-located GPU Enclave Client (`0.1 ms` RTT, 100 Gbps):** Network overhead is negligible — achieves **`20.51–34.89 tok/s`** (`LFM2-8B`), **`20.04–30.28 tok/s`** (`Qwen3.5-9B`), and **`12.99–17.59 tok/s`** (`Qwen3.6-35B`).
+  - **Non-Colocated WAN with GPU Enclave Client + `CUDAGraphDrafter` + `30 KB/CT` 1-Limb Downlink ModSwitch (`2.13×` smaller responses, `0` slot error):**
     - **`1 ms` Same-Region Cloud (10 Gbps):** **`12.94 tok/s`** (`LFM2-8B`), **`12.90 tok/s`** (`Qwen3.5-9B`), **`10.13 tok/s`** (`Qwen3.6-35B`).
     - **`5 ms` Metro Fiber (2 Gbps):** **`4.40 tok/s`** (`LFM2-8B`), **`3.91 tok/s`** (`Qwen3.5-9B`), **`3.37 tok/s`** (`Qwen3.6-35B`) — **all beating `8× B200` non-interactive FHE (`1.70 tok/s`) from a single H100**.
     - **`10 ms` Intercity WAN (1 Gbps):** **`2.41 tok/s`** (`LFM2-8B`), **`2.09 tok/s`** (`Qwen3.5-9B`), **`1.84 tok/s`** (`Qwen3.6-35B`) — **still ahead of `8× B200` non-interactive FHE (`1.70 tok/s`) even on a 35B MoE**.
     - **`20 ms` Cross-Country WAN (1 Gbps, 1× H100):** **`1.56 tok/s`** (`LFM2-8B`, `K=10`), **`1.48 tok/s`** (`Qwen3.5-9B`, `K=10`), **`1.20 tok/s`** (`Qwen3.6-35B`, `K=6`).
 
-### Physically Isolated Two-Process WebSocket Proof (`CUDA_VISIBLE_DEVICES=""` Client ↔ GPU Server)
+### Physically Isolated Two-Process WebSocket Benchmark (`CUDA_VISIBLE_DEVICES=""` 16-Core CPU Client ↔ H100 Server)
 
-In addition to our live MacBook → US-East H100 HTTPS proof below, `bench_live_two_process_websocket` (`phantxm/bench_paper.py`) spawns an isolated `uvicorn` GPU server process alongside a strict CPU-only client OS process (`CUDA_VISIBLE_DEVICES=""`, `torch.cuda.is_available() == False`) over `ws://127.0.0.1/ws` using binary `OP_LINEAR_RPC` + `OP_MOE_RPC` frames and `30 KB/CT` 1-limb modswitched downlink responses (`303.77 MB` across `1,632` RPCs on `LFM2-8B-A1B`), decoding exact coherent text:
-> `"Homomorphic encryption allows computations on encrypted data without revealing the plaintext,"`
+`bench_live_two_process_websocket` (`phantxm/bench_paper.py`) spawns an isolated `uvicorn` GPU server process (`cuda:0`, GPU-fused 1-limb modswitch) alongside a **strictly CPU-only client OS process (`CUDA_VISIBLE_DEVICES=""`, `torch.cuda.is_available() == False`, 16 CPU threads)** running both `PhantxmClient` and the local BF16 speculative drafter on CPU over live `ws://127.0.0.1/ws` binary frames:
 
-### Live Cross-Internet Proof (MacBook → Blind Modal H100)
+| Target + CPU Drafter (`CUDA_VISIBLE_DEVICES=""`) | Client Tensors (Skeleton + Drafter) | `0.1 ms` Loopback | `1.0 ms` Same-AZ | `5.0 ms` Metro | `10.0 ms` Intercity | `20.0 ms` WAN |
+| :--- | --: | --: | --: | --: | --: | --: |
+| **`Qwen/Qwen3.5-4B` + `Qwen3.5-0.8B`** *(Spec `K=5`, 84.4% accept)* | `1.21 GB + 1.44 GB` (`2.65 GB`) | **2.67 tok/s** | **2.77 tok/s** | **2.18 tok/s** | **1.76 tok/s** | **1.25 tok/s** |
+| **`Qwen/Qwen3.5-4B`** *(Unbatched `B=1` AR, no drafter)* | `1.21 GB` | **1.31 tok/s** | **1.33 tok/s** | 0.75 tok/s | — | — |
+| **`LiquidAI/LFM2-8B-A1B`** *(Unbatched `B=1` AR, no drafter)* | `259 MB` | **1.40 tok/s** | **1.39 tok/s** | 0.86 tok/s | — | — |
 
-Verified end-to-end with **zero server linear weights on the laptop** (Apple M5 Pro running native Rust `phantxm_native` over TLS HTTPS to a blind US-East H100 running `phantxm-serve`, `Qwen3.5-4B` BSGS 3-limb):
+Even with **zero client GPU**, `Qwen3.5-4B + Qwen3.5-0.8B` over live WebSockets beats `8× B200` non-interactive FHE (`1.70 tok/s`) across `0.1 ms` (`2.67 tok/s`), `1 ms` (`2.77 tok/s`), `5 ms` (`2.18 tok/s`), and `10 ms` (`1.76 tok/s`) links (`paper/bench_paper_h100.json`).
 
-- **Prompt:** `"In one concise sentence, what is homomorphic encryption?"`
-- **Decrypted output:** `"Homomorphic encryption is a cryptographic technique that allows computations to be performed on encrypted data"`
-- **Keygen (MacBook Rust):** `842 ms` · **Server H100 compute across 2,176 encrypted RPCs:** `4.45 s` (`2.05 ms/RPC`) · **Wire ciphertext entropy:** `7.247 bits/byte`.
+### Live Cross-Internet Benchmark (Apple M5 Pro MacBook → US-East H100)
+
+Verified end-to-end on a physical **Apple M5 Pro MacBook** (`0` server weights on disk; `1.21 GB` BF16 `Qwen3.5-4B` skeleton on CPU + `1.44 GB` FP16 `Qwen3.5-0.8B` drafter running at **`32.0 tok/s`** on the laptop's Metal `mps` GPU) over residential Wi-Fi and a `58.9 ms` Keep-Alive HTTPS cloud ingress proxy to a blind US-East H100 (`preset="2limb"`, GPU-fused `30 KB/CT` 1-limb modswitch):
+
+- **Unbatched `B=1` AR (`8` tokens, `1,152` RPCs):** `0.09 tok/s` (`1.72 ms/RPC` H100 compute, `92.8 ms/RPC` Wi-Fi + proxy RTT) — *"Homomorphic encryption keeps data private by math..."*
+- **Speculative `K=8` (`48` tokens in `7` passes, `78.8%` accept = `6.86` tok/pass, `1,024` RPCs):** **`0.28 tok/s`** (**`3.1×` faster** than unbatched AR; `3.86 ms/RPC` H100 compute, `150.1 ms/RPC` residential Wi-Fi upload/download across `552.6 MB` up / `927.2 MB` modswitched down), decoding exact valid Python `merge_intervals` code.
 
 ---
 

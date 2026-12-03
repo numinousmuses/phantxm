@@ -184,6 +184,10 @@ class BGVContext:
         return self._perm_cache[step]
 
     def keygen(self, rng: Optional[np.random.Generator] = None) -> SecretKey:
+        if rng is None and self._fast is not None:
+            seed_u64 = int.from_bytes(os.urandom(8), "little")
+            s, s_ntt = self._fast.keygen_secret(seed_u64)
+            return SecretKey(s_coeff=s, s_ntt_qp=s_ntt)
         if rng is None:
             seed = int.from_bytes(os.urandom(16), "little")
             rng = np.random.default_rng(seed)
@@ -325,6 +329,67 @@ class BGVContext:
         seeds = np.stack([np.frombuffer(ct.seed, dtype=np.uint8) for ct in cts], axis=0)
         c0_all = np.stack([ct.c0.astype(np.uint32) for ct in cts], axis=0)
         return seeds, c0_all
+
+    def quantize_encrypt_wire_seeded(
+        self,
+        sk: SecretKey,
+        x_f32: np.ndarray,
+        act_bits: int,
+        half_mode: int,
+    ) -> Tuple[bytes, np.ndarray]:
+        """Fused zero-copy float32 quantize + slot-pack + encrypt + seeded wire pack."""
+        x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
+        if self._fast is not None:
+            seed_u64 = int.from_bytes(os.urandom(8), "little")
+            return self._fast.quantize_encrypt_wire_seeded(
+                sk.s_ntt_qp, x_c, int(act_bits), int(half_mode), seed_u64
+            )
+        from .wire import serialize_seeded_arrays
+
+        p = self.params
+        n_tokens, K = x_c.shape
+        n_in_ct = (K + p.N - 1) // p.N
+        qmax = (1 << (act_bits - 1)) - 1
+        max_abs = np.max(np.abs(x_c), axis=1)
+        x_scales = np.where(max_abs > 0, max_abs / qmax, 1.0).astype(np.float32)
+        x_q = np.clip(np.rint(x_c / x_scales[:, None]), -qmax, qmax).astype(np.int64)
+        slots_batch = np.zeros((n_tokens, n_in_ct * p.N), dtype=np.int64)
+        slots_batch[:, :K] = x_q
+        if half_mode == 1 and n_in_ct == 1:
+            slots_batch[:, p.half_N : p.half_N + K] = x_q
+        slots_batch = slots_batch.reshape(n_tokens * n_in_ct, p.N)
+        seeds, c0_in = self.encrypt_batch_arrays(sk, slots_batch)
+        return serialize_seeded_arrays(seeds, c0_in), x_scales
+
+    def decrypt_rescale_modswitched_1limb(
+        self,
+        sk: SecretKey,
+        buf: bytes,
+        x_scales: np.ndarray,
+        w_scales: np.ndarray,
+        n_tokens: int,
+        out_features: int,
+        half_mode: int,
+    ) -> np.ndarray:
+        """Fused 1-limb modswitched unpack + decrypt + Half-Ring fold + float32 rescale."""
+        xs_c = np.ascontiguousarray(x_scales, dtype=np.float32)
+        ws_c = np.ascontiguousarray(w_scales, dtype=np.float32)
+        if self._fast is not None:
+            return self._fast.unpack_decrypt_rescale_1limb(
+                sk.s_ntt_qp, buf, xs_c, ws_c, int(n_tokens), int(out_features), int(half_mode)
+            )
+        from .wire import deserialize_and_decrypt_modswitched_1limb
+
+        p = self.params
+        n_out_ct = (out_features + p.N - 1) // p.N
+        dec_slots = deserialize_and_decrypt_modswitched_1limb(self, sk, buf)
+        dec_2d = dec_slots.reshape(n_tokens, n_out_ct * p.N)
+        dec_out = (
+            dec_2d[:, :out_features] + dec_2d[:, p.half_N : p.half_N + out_features]
+            if half_mode == 2
+            else dec_2d[:, :out_features]
+        )
+        return dec_out.astype(np.float32) * (xs_c[:, None] * ws_c[None, :])
 
     def decrypt_batch_arrays(
         self, sk: SecretKey, c0_all: np.ndarray, c1_all: np.ndarray

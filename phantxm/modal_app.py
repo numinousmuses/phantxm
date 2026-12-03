@@ -58,6 +58,11 @@ image = (
         remote_path="/root/phantxm_src/README.md",
         copy=True,
     )
+    .add_local_file(
+        str(_REPO_ROOT / "LICENSE"),
+        remote_path="/root/phantxm_src/LICENSE",
+        copy=True,
+    )
     .add_local_dir(
         str(_REPO_ROOT / "phantxm"),
         remote_path="/root/phantxm_src/phantxm",
@@ -887,6 +892,68 @@ def bench_paper_1xh100() -> dict:
     return res
 
 
+@app.function(
+    image=image,
+    gpu="H100",
+    cpu=16.0,
+    memory=65536,
+    timeout=2400,
+    volumes={"/vol": vol},
+)
+def bench_isolated_ws_1xh100() -> dict:
+    """Run strictly isolated 16-core CPU client (`CUDA_VISIBLE_DEVICES=''`) <-> H100 uvicorn WebSocket suite."""
+    import os
+    import subprocess
+    import sys
+
+    _setup_cuda_env()
+    print(f"[HOST] cpu_count={os.cpu_count()}", flush=True)
+    from phantxm.bench_paper import bench_live_two_process_websocket, verify_bgv_modswitch_1limb
+
+    t0 = time.perf_counter()
+    res = {
+        "modswitch_1limb": verify_bgv_modswitch_1limb(),
+        "models": {},
+    }
+    for idx, (mid, did) in enumerate([
+        ("LiquidAI/LFM2-8B-A1B", "LiquidAI/LFM2-1.2B"),
+        ("Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-0.8B"),
+    ]):
+        tag = mid.split("/")[-1]
+        res["models"][tag] = bench_live_two_process_websocket(
+            mid, did, "/vol/bundles", port=18940 + idx
+        )
+    res["wall_s"] = round(time.perf_counter() - t0, 1)
+    vol.commit()
+    return res
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    cpu=8.0,
+    memory=49152,
+    timeout=900,
+    max_containers=1,
+    volumes={"/vol": vol},
+)
+@modal.asgi_app()
+def ws_qwen4b():
+    """Ephemeral H100 encrypted linear WebSocket/HTTP server for live physical laptop benchmarks."""
+    _setup_cuda_env()
+    from phantxm.runtime.server import create_fastapi_app
+
+    return create_fastapi_app(
+        "/vol/bundles/Qwen3.5-4B",
+        backend="cuda",
+        preset="2limb",
+        scheme="bsgs",
+        downlink_modswitch=True,
+        cache_lm_head=True,
+        pre_ntt_budget_gb=68.0,
+    )
+
+
 @app.local_entrypoint()
 def main(
     action: str = "bench_2limb",
@@ -915,6 +982,8 @@ def main(
         res = verify_and_bench_cheetah_1xh100.remote()
     elif action == "bench_paper":
         res = bench_paper_1xh100.remote()
+    elif action == "bench_isolated_ws":
+        res = bench_isolated_ws_1xh100.remote()
     elif action == "suite_1x":
         res = bench_suite_1xh100.remote(configs_json=configs_json)
     elif action == "suite_2x":

@@ -207,7 +207,7 @@ class SpeculativeEncryptedGenerator:
 
                 layer.conv.in_proj.register_forward_hook(_make_conv_hook(idx))
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def generate(
         self,
         prompt: str | None = None,

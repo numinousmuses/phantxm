@@ -193,6 +193,11 @@ def serialize_modswitched_1limb(ctx: BGVContext, y0: np.ndarray, y1: np.ndarray)
     """Modulus-switch 2-limb (q0, q1) -> 1-limb (q0) & 30-bit pack (64 KB -> 30 KB per CT!)."""
     p = ctx.params
     assert p.num_q == 2, "1-limb BGV downlink modswitch requires 2-limb preset"
+    if ctx._fast is not None:
+        return ctx._fast.modswitch_pack_1limb(
+            np.ascontiguousarray(y0, dtype=np.uint32),
+            np.ascontiguousarray(y1, dtype=np.uint32),
+        )
     q0, q1, t = int(p.q_primes[0]), int(p.q_primes[1]), int(p.t)
     t_inv_q1 = pow(t % q1, -1, q1)
     q1_inv_q0 = pow(q1 % q0, -1, q0)
@@ -215,6 +220,8 @@ def serialize_modswitched_1limb(ctx: BGVContext, y0: np.ndarray, y1: np.ndarray)
 def deserialize_and_decrypt_modswitched_1limb(ctx: BGVContext, sk, buf: bytes) -> np.ndarray:
     """Unpack 30-bit 1-limb modswitched downlink CTs and decrypt directly mod q0 -> (B, N) int64 slots."""
     p = ctx.params
+    if ctx._fast is not None:
+        return ctx._fast.unpack_decrypt_1limb(sk.s_ntt_qp, buf)
     (hdr,) = struct.unpack_from("<I", buf, 0)
     B = int(hdr & ~MODSWITCH_1LIMB_FLAG)
     unpacked = unpack_u30_array(buf, 2 * B * p.N, offset=4).reshape(2, B, p.N)

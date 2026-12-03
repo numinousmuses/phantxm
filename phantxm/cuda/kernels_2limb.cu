@@ -2431,7 +2431,111 @@ std::vector<torch::Tensor> bsgs_forward_packed60_indexed_cuda(
     return {y0, y1};
 }
 
+__global__ void modswitch_pack_1limb_kernel(
+    const uint32_t* __restrict__ y0,
+    const uint32_t* __restrict__ y1,
+    uint8_t* __restrict__ out_bytes,
+    int B_ct,
+    const uint32_t* __restrict__ psi_br_qp,
+    const uint32_t* __restrict__ psi_br_shoup_qp,
+    const uint32_t* __restrict__ psi_inv_br_qp,
+    const uint32_t* __restrict__ psi_inv_br_shoup_qp,
+    const uint32_t* __restrict__ n_inv_qp,
+    const uint32_t* __restrict__ n_inv_shoup_qp,
+    uint32_t t_inv_q1, uint32_t t_inv_q1_s,
+    uint32_t q1_inv_q0, uint32_t q1_inv_q0_s
+) {
+    __shared__ uint32_t sm0[N];
+    __shared__ uint32_t sm1[N];
+    const int poly_idx = blockIdx.x;
+    const int comp_idx = poly_idx / B_ct;
+    const int b = poly_idx % B_ct;
+    const int tid = threadIdx.x;
+
+    const uint32_t* src = (comp_idx == 0) ? y0 : y1;
+    const uint32_t* src0 = src + ((size_t)b * 2 + 0) * N;
+    const uint32_t* src1 = src + ((size_t)b * 2 + 1) * N;
+    #pragma unroll
+    for (int iter = 0; iter < 8; ++iter) {
+        int i = tid + iter * 512;
+        sm0[i] = src0[i];
+        sm1[i] = src1[i];
+    }
+    __syncthreads();
+
+    const uint32_t q0 = c_all_primes[0];
+    const uint32_t q1 = c_all_primes[1];
+    ntt_inverse_smem_shoup(sm0, psi_inv_br_qp + 0 * N, psi_inv_br_shoup_qp + 0 * N, n_inv_qp[0], n_inv_shoup_qp[0], q0);
+    ntt_inverse_smem_shoup(sm1, psi_inv_br_qp + 1 * N, psi_inv_br_shoup_qp + 1 * N, n_inv_qp[1], n_inv_shoup_qp[1], q1);
+
+    const uint32_t half_q1 = q1 >> 1;
+    #pragma unroll
+    for (int iter = 0; iter < 8; ++iter) {
+        int i = tid + iter * 512;
+        uint32_t c1_v = sm1[i];
+        uint32_t neg_c1 = (c1_v == 0u) ? 0u : (q1 - c1_v);
+        uint32_t raw_d = mul_mod_shoup(neg_c1, t_inv_q1, t_inv_q1_s, q1);
+        int64_t delta = (raw_d > half_q1) ? ((int64_t)raw_d - (int64_t)q1) : (int64_t)raw_d;
+        int64_t rem = ((int64_t)sm0[i] + (int64_t)T_PRIME * delta) % (int64_t)q0;
+        if (rem < 0) rem += (int64_t)q0;
+        sm0[i] = mul_mod_shoup((uint32_t)rem, q1_inv_q0, q1_inv_q0_s, q0);
+    }
+    __syncthreads();
+
+    ntt_forward_smem_shoup(sm0, psi_br_qp + 0 * N, psi_br_shoup_qp + 0 * N, q0);
+
+    uint8_t* dst_poly = out_bytes + (size_t)poly_idx * 15360ULL;
+    #pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        int g = tid + sub * 512;
+        int b4 = g * 4;
+        uint64_t a0 = (uint64_t)(sm0[b4 + 0] & 0x3FFFFFFFu);
+        uint64_t a1 = (uint64_t)(sm0[b4 + 1] & 0x3FFFFFFFu);
+        uint64_t a2 = (uint64_t)(sm0[b4 + 2] & 0x3FFFFFFFu);
+        uint64_t a3 = (uint64_t)(sm0[b4 + 3] & 0x3FFFFFFFu);
+        uint64_t lo = a0 | (a1 << 30) | ((a2 & 0xFu) << 60);
+        uint64_t hi = (a2 >> 4) | (a3 << 26);
+        uint8_t* p = dst_poly + g * 15;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) p[k] = (uint8_t)((lo >> (k * 8)) & 0xFFu);
+        #pragma unroll
+        for (int k = 0; k < 7; ++k) p[8 + k] = (uint8_t)((hi >> (k * 8)) & 0xFFu);
+    }
+}
+
+torch::Tensor modswitch_pack_1limb_cuda(
+    torch::Tensor y0,
+    torch::Tensor y1,
+    torch::Tensor psi_br_qp, torch::Tensor psi_br_shoup_qp,
+    torch::Tensor psi_inv_br_qp, torch::Tensor psi_inv_br_shoup_qp,
+    torch::Tensor n_inv_qp, torch::Tensor n_inv_shoup_qp,
+    int64_t t_inv_q1, int64_t t_inv_q1_s,
+    int64_t q1_inv_q0, int64_t q1_inv_q0_s
+) {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    auto y0_c = y0.contiguous();
+    auto y1_c = y1.contiguous();
+    const int B_ct = y0_c.size(0);
+    auto out = torch::empty({2 * B_ct, 15360}, y0_c.options().dtype(torch::kUInt8));
+    modswitch_pack_1limb_kernel<<<2 * B_ct, 512, 0, stream>>>(
+        reinterpret_cast<const uint32_t*>(y0_c.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(y1_c.data_ptr<int32_t>()),
+        out.data_ptr<uint8_t>(),
+        B_ct,
+        reinterpret_cast<const uint32_t*>(psi_br_qp.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(psi_br_shoup_qp.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(psi_inv_br_qp.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(psi_inv_br_shoup_qp.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(n_inv_qp.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(n_inv_shoup_qp.data_ptr<int32_t>()),
+        static_cast<uint32_t>(t_inv_q1), static_cast<uint32_t>(t_inv_q1_s),
+        static_cast<uint32_t>(q1_inv_q0), static_cast<uint32_t>(q1_inv_q0_s)
+    );
+    return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("modswitch_pack_1limb", &modswitch_pack_1limb_cuda);
     m.def("hoist_decompose", &hoist_decompose_cuda);
     m.def("keyswitch_rotate_fused", &keyswitch_rotate_fused_cuda);
     m.def("lift_int8_diags_to_ntt", &lift_int8_diags_to_ntt_cuda);

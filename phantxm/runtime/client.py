@@ -92,17 +92,9 @@ class _FusedGroupCoordinator:
             return up_buf, ("gpu", n_tokens, x_scales_gpu)
 
         x_np = x_2d.detach().float().cpu().numpy()
-        qmax = (1 << (self.client.act_bits - 1)) - 1
-        max_abs = np.max(np.abs(x_np), axis=1)
-        x_scales = np.where(max_abs > 0, max_abs / qmax, 1.0).astype(np.float32)
-        x_q = np.clip(np.rint(x_np / x_scales[:, None]), -qmax, qmax).astype(np.int64)
-        slots_batch = np.zeros((n_tokens, n_in_ct * p.N), dtype=np.int64)
-        slots_batch[:, :K] = x_q
-        if hm == 1:
-            slots_batch[:, p.half_N : p.half_N + K] = x_q
-        slots_batch = slots_batch.reshape(n_tokens * n_in_ct, p.N)
-        seeds, c0_in = self.client.ctx.encrypt_batch_arrays(self.client.sk, slots_batch)
-        up_buf = serialize_seeded_arrays(seeds, c0_in)
+        up_buf, x_scales = self.client.ctx.quantize_encrypt_wire_seeded(
+            self.client.sk, x_np, self.client.act_bits, hm
+        )
         self.client.stats["client_enc_ms"] += (time.perf_counter() - t_enc) * 1000.0
         return up_buf, ("cpu", n_tokens, x_scales)
 
@@ -114,15 +106,10 @@ class _FusedGroupCoordinator:
         t_dec = time.perf_counter()
 
         if is_modswitched_1limb_buf(down_buf):
-            dec_slots = deserialize_and_decrypt_modswitched_1limb(self.client.ctx, self.client.sk, down_buf)
-            dec_2d = dec_slots.reshape(n_tokens, n_out_ct * p.N)
-            dec_out = (
-                dec_2d[:, : self.op.out_features] + dec_2d[:, p.half_N : p.half_N + self.op.out_features]
-                if hm == 2
-                else dec_2d[:, : self.op.out_features]
-            )
             xs_np = x_scales.cpu().numpy() if isinstance(x_scales, torch.Tensor) else x_scales
-            y_fp = dec_out.astype(np.float32) * (xs_np[:, None] * self.w_scales[None, :])
+            y_fp = self.client.ctx.decrypt_rescale_modswitched_1limb(
+                self.client.sk, down_buf, xs_np, self.w_scales, n_tokens, self.op.out_features, hm
+            )
             self.client.stats["client_dec_ms"] += (time.perf_counter() - t_dec) * 1000.0
             return torch.from_numpy(y_fp).to(device=orig_device, dtype=orig_dtype)
 
@@ -321,9 +308,13 @@ class PhantxmExpertsProxy(nn.Module):
         wb_dn = select_op_weight_bits(
             max(1, moe.top_k) * moe.moe_intermediate_size, client.preset, client.weight_bits_arg
         )
-        self.gu_scales = (gu_scales.float() * weight_scale_multiplier(wb_gu)).to(client.device)       # (E, 2*d)
-        self.dn_exp_scales = dn_exp_scales.float().to(client.device)                                  # (E,)
-        self.dn_row_scales = (dn_row_scales.float() * weight_scale_multiplier(wb_dn)).to(client.device)  # (H,)
+        gu_sc_f32 = gu_scales.float() * weight_scale_multiplier(wb_gu)
+        dn_row_sc_f32 = dn_row_scales.float() * weight_scale_multiplier(wb_dn)
+        self.gu_scales = gu_sc_f32.to(client.device)       # (E, 2*d)
+        self.gu_scales_np = gu_sc_f32.cpu().numpy()        # (E, 2*d) cached on host
+        self.dn_exp_scales = dn_exp_scales.float().to(client.device)  # (E,)
+        self.dn_row_scales = dn_row_sc_f32.to(client.device)          # (H,)
+        self.dn_row_scales_np = dn_row_sc_f32.cpu().numpy()           # (H,) cached on host
         if client._cheetah_crypto is not None:
             from phantxm.cuda.cheetah_engine import select_cheetah_tile
 
@@ -464,17 +455,9 @@ class PhantxmExpertsProxy(nn.Module):
             return up_buf, ("gpu", n_tokens, out_features, hm, h_w, w_w, x_scales_gpu, w_scales_gpu)
 
         x_np = x_2d.detach().float().cpu().numpy()
-        qmax = (1 << (self.client.act_bits - 1)) - 1
-        max_abs = np.max(np.abs(x_np), axis=1)
-        x_scales = np.where(max_abs > 0, max_abs / qmax, 1.0).astype(np.float32)
-        x_q = np.clip(np.rint(x_np / x_scales[:, None]), -qmax, qmax).astype(np.int64)
-        slots_batch = np.zeros((n_tokens, n_in_ct * p.N), dtype=np.int64)
-        slots_batch[:, :K] = x_q
-        if hm == 1:
-            slots_batch[:, p.half_N : p.half_N + K] = x_q
-        slots_batch = slots_batch.reshape(n_tokens * n_in_ct, p.N)
-        seeds, c0_in = self.client.ctx.encrypt_batch_arrays(self.client.sk, slots_batch)
-        up_buf = serialize_seeded_arrays(seeds, c0_in)
+        up_buf, x_scales = self.client.ctx.quantize_encrypt_wire_seeded(
+            self.client.sk, x_np, self.client.act_bits, hm
+        )
         self.client.stats["client_enc_ms"] += (time.perf_counter() - t_enc) * 1000.0
         return up_buf, ("cpu", n_tokens, out_features, hm, h_w, w_w, x_scales, w_scales_gpu)
 
@@ -485,16 +468,11 @@ class PhantxmExpertsProxy(nn.Module):
         t_dec = time.perf_counter()
 
         if is_modswitched_1limb_buf(down_buf):
-            dec_slots = deserialize_and_decrypt_modswitched_1limb(self.client.ctx, self.client.sk, down_buf)
-            dec_2d = dec_slots.reshape(n_tokens, n_out_ct * p.N)
-            dec_out = (
-                dec_2d[:, :out_features] + dec_2d[:, p.half_N : p.half_N + out_features]
-                if hm == 2
-                else dec_2d[:, :out_features]
-            )
             xs_np = x_scales.cpu().numpy() if isinstance(x_scales, torch.Tensor) else x_scales
-            ws_np = w_scales_gpu.cpu().numpy()
-            y_fp = dec_out.astype(np.float32) * (xs_np[:, None] * ws_np[None, :])
+            ws_np = w_scales_gpu.cpu().numpy() if isinstance(w_scales_gpu, torch.Tensor) else w_scales_gpu
+            y_fp = self.client.ctx.decrypt_rescale_modswitched_1limb(
+                self.client.sk, down_buf, xs_np, ws_np, n_tokens, out_features, hm
+            )
             self.client.stats["client_dec_ms"] += (time.perf_counter() - t_dec) * 1000.0
             return torch.from_numpy(y_fp).to(device=out_device, dtype=torch.float32)
 
@@ -778,43 +756,78 @@ class PhantxmClient:
                 from phantxm.cuda.cheetah_engine import CheetahClientCrypto
 
                 self._cheetah_crypto = CheetahClientCrypto(self.ctx, self.sk, device=device)
-                self._install_fast_cuda_conv1d()
             else:
                 from phantxm.cuda.client_crypto import CUDAClientCrypto
 
                 self._gpu_crypto = CUDAClientCrypto(self.ctx, self.sk, device=device)
-                self._install_fast_cuda_conv1d()
+        self._install_fast_cuda_conv1d()
 
         # 2. Load client-side weights & instantiate zero-linear/zero-expert HF skeleton
         self.tokenizer = AutoTokenizer.from_pretrained(str(self.bundle_dir))
         self.model = self._build_client_model()
 
     def _install_fast_cuda_conv1d(self) -> None:
-        """Replace slow PyTorch fallback causal_conv1d_update & DeltaNet with 1-launch CUDA kernels."""
-        if self._gpu_crypto is not None and hasattr(self._gpu_crypto.ext, "causal_conv1d_update"):
-            ext = self._gpu_crypto.ext
-        else:
-            try:
-                from phantxm.cuda.engine import get_cuda_ext
-                ext = get_cuda_ext(2)
-            except Exception:
-                return
-        if not hasattr(ext, "causal_conv1d_update"):
-            return
+        """Replace slow HF fallback causal_conv1d_update & 64-chunk DeltaNet on CPU, MPS, and CUDA."""
+        ext = None
+        if str(self.device).startswith("cuda") and torch.cuda.is_available():
+            if self._gpu_crypto is not None and hasattr(self._gpu_crypto.ext, "causal_conv1d_update"):
+                ext = self._gpu_crypto.ext
+            else:
+                try:
+                    from phantxm.cuda.engine import get_cuda_ext
+                    ext = get_cuda_ext(2)
+                except Exception:
+                    ext = None
 
         def _fast_causal_conv1d_update(hidden_states, conv_state, weight, bias=None, activation=None):
-            if hidden_states.is_cuda and conv_state.shape[-1] <= 16:
+            if ext is not None and hidden_states.is_cuda and conv_state.shape[-1] <= 16:
                 apply_silu = 1 if activation in ("silu", "swish") else 0
                 if activation is None or apply_silu:
                     return ext.causal_conv1d_update(hidden_states, conv_state, weight, bias, apply_silu)
             _, hidden_size, seq_len = hidden_states.shape
             state_len = conv_state.shape[-1]
-            hs_new = torch.cat([conv_state, hidden_states], dim=-1).to(weight.dtype)
-            conv_state.copy_(hs_new[:, :, -state_len:])
-            out = F.conv1d(hs_new, weight.unsqueeze(1), bias, padding=0, groups=hidden_size)[:, :, -seq_len:]
+            hs_cat = torch.cat([conv_state, hidden_states], dim=-1)
+            conv_state.copy_(hs_cat[:, :, -state_len:].to(conv_state.dtype))
+            w_len = weight.shape[-1]
+            if w_len <= 8 and seq_len <= 32:
+                # Vectorized unfold dot-product avoids slow unvectorized BF16 depthwise F.conv1d on CPU/MPS
+                win = hs_cat[:, :, -(seq_len + w_len - 1) :].float().unfold(-1, w_len, 1)
+                out = (win * weight.float().view(1, hidden_size, 1, w_len)).sum(-1)
+                if bias is not None:
+                    out = out + bias.float().view(1, hidden_size, 1)
+            else:
+                out = F.conv1d(hs_cat.float(), weight.float().unsqueeze(1), bias.float() if bias is not None else None, padding=0, groups=hidden_size)[:, :, -seq_len:]
             if activation in ("silu", "swish"):
                 out = F.silu(out)
             return out.to(hidden_states.dtype)
+
+        def _fast_causal_conv1d_fn(hidden_states, weight, bias=None, activation=None, **kwargs):
+            _, hidden_size, seq_len = hidden_states.shape
+            w_len = weight.shape[-1]
+            if not hidden_states.is_cuda and w_len <= 8:
+                # Vectorized unfold dot-product is >1000x faster than depthwise F.conv1d(groups=C) on CPU/MPS!
+                padded = F.pad(hidden_states.float(), (w_len - 1, 0))
+                win = padded.unfold(-1, w_len, 1)
+                out = (win * weight.float().view(1, hidden_size, 1, w_len)).sum(-1)
+                if bias is not None:
+                    out = out + bias.float().view(1, hidden_size, 1)
+            else:
+                out = F.conv1d(
+                    hidden_states.float(),
+                    weight=weight.float().unsqueeze(1),
+                    bias=bias.float() if bias is not None else None,
+                    padding=w_len - 1,
+                    groups=hidden_size,
+                )[:, :, :seq_len]
+            if activation in ("silu", "swish"):
+                out = F.silu(out)
+            return out.to(hidden_states.dtype)
+
+        try:
+            import phantxm_native as _pn
+            _rust_gdr = getattr(_pn, "gated_delta_rule_cpu", None)
+        except Exception:
+            _rust_gdr = None
 
         for mod_name in (
             "transformers.models.qwen3_5.modeling_qwen3_5",
@@ -828,13 +841,15 @@ class PhantxmClient:
                 mod = importlib.import_module(mod_name)
                 if hasattr(mod, "causal_conv1d_update"):
                     setattr(mod, "causal_conv1d_update", _fast_causal_conv1d_update)
-                # Fused 1-launch CUDA gated_delta_rule for L <= 32 (200x faster than Python loop, zero Triton JIT!)
-                if hasattr(ext, "gated_delta_rule_recurrent") and hasattr(mod, "torch_recurrent_gated_delta_rule"):
+                if hasattr(mod, "causal_conv1d_fn"):
+                    setattr(mod, "causal_conv1d_fn", _fast_causal_conv1d_fn)
+                if hasattr(mod, "torch_recurrent_gated_delta_rule"):
                     orig_rec = getattr(mod, "torch_recurrent_gated_delta_rule")
+                    raw_rec = getattr(orig_rec, "__wrapped__", orig_rec)
                     if orig_rec is not None and not getattr(orig_rec, "_phantxm_cuda_rec", False):
-                        def _make_fast_rec(or_fn):
+                        def _make_fast_rec(or_fn, rw_fn):
                             def _fast_rec(query, key, value, g=None, beta=None, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=False, **kw):
-                                if query.is_cuda and query.shape[1] <= 32 and query.shape[-1] <= 128 and value.shape[-1] <= 128:
+                                if ext is not None and hasattr(ext, "gated_delta_rule_recurrent") and query.is_cuda and query.shape[1] <= 32 and query.shape[-1] <= 128 and value.shape[-1] <= 128:
                                     B, L, H_k, d_k = query.shape
                                     H_v, d_v = value.shape[2], value.shape[3]
                                     if initial_state is None:
@@ -845,17 +860,41 @@ class PhantxmClient:
                                         query, key, value, g, beta, st, 1 if use_qk_l2norm_in_kernel else 0
                                     )
                                     return out, (st if output_final_state else None)
-                                return or_fn(query, key, value, g=g, beta=beta, initial_state=initial_state, output_final_state=output_final_state, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, **kw)
+                                if _rust_gdr is not None and query.device.type == "cpu":
+                                    orig_dt = query.dtype
+                                    B, L, H_k, d_k = query.shape
+                                    H_v, d_v = value.shape[2], value.shape[3]
+                                    qf = query.float().contiguous().view(-1).numpy()
+                                    kf = key.float().contiguous().view(-1).numpy()
+                                    vf = value.float().contiguous().view(-1).numpy()
+                                    gf = g.float().contiguous().view(-1).numpy()
+                                    bf = beta.float().contiguous().view(-1).numpy()
+                                    if initial_state is None:
+                                        st = torch.zeros((B, H_v, d_k, d_v), dtype=torch.float32)
+                                    else:
+                                        st = initial_state.float().contiguous().clone()
+                                    out_np = _rust_gdr(
+                                        qf, kf, vf, gf, bf, st.view(-1).numpy(),
+                                        B, L, H_k, d_k, H_v, d_v, bool(use_qk_l2norm_in_kernel),
+                                    )
+                                    out_t = torch.from_numpy(out_np).view(B, H_v, L, d_v)
+                                    if L > 1:
+                                        out_t = out_t.transpose(1, 2).contiguous()
+                                    else:
+                                        out_t = out_t.view(B, 1, H_v, d_v)
+                                    return out_t.to(orig_dt), (st if output_final_state else None)
+                                fn_use = rw_fn if not query.is_cuda else or_fn
+                                return fn_use(query, key, value, g=g, beta=beta, initial_state=initial_state, output_final_state=output_final_state, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, **kw)
                             _fast_rec._phantxm_cuda_rec = True
                             return _fast_rec
-                        fast_rec_fn = _make_fast_rec(orig_rec)
+                        fast_rec_fn = _make_fast_rec(orig_rec, raw_rec)
                         setattr(mod, "torch_recurrent_gated_delta_rule", fast_rec_fn)
                         if hasattr(mod, "torch_chunk_gated_delta_rule"):
                             orig_chunk = getattr(mod, "torch_chunk_gated_delta_rule")
                             if orig_chunk is not None and not getattr(orig_chunk, "_phantxm_wrapped", False):
                                 def _make_fast_chunk(oc, fr):
                                     def _fast_chunk(q, k, v, g=None, beta=None, **kw):
-                                        if q.shape[1] <= 32:
+                                        if q.shape[1] <= 64 or q.device.type == "cpu":
                                             return fr(q, k, v, g=g, beta=beta, **kw)
                                         return oc(q, k, v, g=g, beta=beta, **kw)
                                     _fast_chunk._phantxm_wrapped = True
@@ -1058,7 +1097,8 @@ class PhantxmClient:
                     w_sc = client_sd[f"op_{lm_op.op_id}.w_scales"].float()
                     mapped_sd["lm_head.weight"] = (w_i8 * w_sc[:, None]).to(device=self.device, dtype=self.dtype)
 
-        # Materialize remaining non-linear parameters & buffers
+        # Materialize remaining non-linear parameters & buffers in target dtype
+        model = model.to(dtype=self.dtype)
         model.to_empty(device=self.device)
         # Re-instantiate ALL rotary embedding modules (rotary_emb, pos_emb on LFM2, per-layer RoPE)
         # so non-persistent `inv_freq` buffers are exact rather than uninitialized meta memory!
@@ -1079,10 +1119,18 @@ class PhantxmClient:
         if bad_missing:
             raise RuntimeError(f"Missing client weights: {bad_missing[:10]}")
 
+        if (
+            lm_is_linear
+            and getattr(model.config, "tie_word_embeddings", True)
+            and hasattr(model, "model")
+            and hasattr(model.model, "embed_tokens")
+        ):
+            model.lm_head.weight = model.model.embed_tokens.weight
+
         model.eval()
         return model
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def build_prefix_cache(self, prefix_prompt: str) -> Tuple[object, int]:
         """Prefill a reusable client-side KV/DeltaNet/ShortConv prefix cache (zero server state!)."""
         input_ids = self.tokenizer(prefix_prompt, return_tensors="pt")["input_ids"].to(self.device)
@@ -1092,7 +1140,7 @@ class PhantxmClient:
             out = self.model(input_ids=input_ids, use_cache=True)
         return out.past_key_values, int(input_ids.shape[1])
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def generate(
         self,
         prompt: str,

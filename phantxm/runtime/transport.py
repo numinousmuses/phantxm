@@ -261,7 +261,7 @@ class WebSocketTransport:
 
     def init_session(self, gks: GaloisKeySet | None) -> int:
         gk_buf = b"" if gks is None else serialize_galois_keys(gks)
-        chunk_size = 2 * 1024 * 1024  # 2 MiB chunks stay well below any cloud WS proxy frame cap
+        chunk_size = 512 * 1024  # 512 KiB chunks stay below 1 MiB cloud WS ingress proxy caps
         if len(gk_buf) <= chunk_size:
             payload = struct.pack("<B", OP_INIT_SESSION) + gk_buf
             self.bytes_up += len(payload)

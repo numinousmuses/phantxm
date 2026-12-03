@@ -246,6 +246,10 @@ class PhantxmServerEngine:
             c0_np = np.frombuffer(
                 seeded_cts_buf, dtype=np.uint32, count=B_ct * p.num_q * p.N, offset=4 + seeds_bytes
             ).reshape(B_ct, p.num_q, p.N)
+            if self.downlink_modswitch and hasattr(self._cuda_engine, "_pack_modswitch_1limb_gpu"):
+                return self._cuda_engine.matmul_batch_seeded(
+                    session_id, op_id, n_tokens, seeds_np, c0_np, modswitch_1limb=True
+                )
             y_c0, y_c1 = self._cuda_engine.matmul_batch_seeded(
                 session_id, op_id, n_tokens, seeds_np, c0_np
             )
@@ -286,6 +290,10 @@ class PhantxmServerEngine:
             c0_np = np.frombuffer(
                 seeded_cts_buf, dtype=np.uint32, count=B_ct * p.num_q * p.N, offset=4 + seeds_bytes
             ).reshape(B_ct, p.num_q, p.N)
+            if self.downlink_modswitch and hasattr(self._cuda_engine, "_pack_modswitch_1limb_gpu"):
+                return self._cuda_engine.moe_matmul_seeded(
+                    session_id, moe_id, is_down, n_tokens, expert_pool, seeds_np, c0_np, modswitch_1limb=True
+                )
             y_c0, y_c1 = self._cuda_engine.moe_matmul_seeded(
                 session_id, moe_id, is_down, n_tokens, expert_pool, seeds_np, c0_np
             )
