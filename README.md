@@ -172,7 +172,10 @@ Caching a shared system prompt or document prefix snapshots the client's local K
 *Client hardware & memory notes:*
 - **Without a local drafter (co-located / `B=1` AR):** Client holds deduplicated BF16 `Client Weights` (`259 MB` on `LFM2-8B-A1B`, `1.21 GB` on `Qwen3.5-4B`, up to `2.50 GB` on 30B) + standard KV/DeltaNet cache (`~50–300 MB` per 8K context).
 - **With a local `0.8B–2B` speculative drafter over WAN:** Adds **`+1.44 GB`** (`Qwen3.5-0.8B` FP16/BF16), **`+2.23 GB`** (`LFM2-1.2B` BF16), up to **`+4.0 GB`** in BF16 (or `~0.5–1.2 GB` INT4-quantized) on the client (`2.65 GB` total model tensors for `Qwen3.5-4B + 0.8B`; `2.49 GB` total for `LFM2-8B + 1.2B`).
-- **Client compute:** Runs either on a lightweight co-located GPU enclave (for `20–35 tok/s` Cheetah) or strictly on CPU / Apple Silicon via our multi-core SIMD Rust `phantxm_native` extension (Shoup NTTs, `m + t·e` 1-NTT encryption, 1-limb modswitch unpacking, and L1-resident SIMD Gated DeltaNet).
+- **Client compute:** Runs either on a lightweight co-located GPU enclave (for `20–35 tok/s` Cheetah), strictly on CPU / Apple Silicon via our multi-core SIMD Rust `phantxm_native` extension, or inside an **attested cloud CPU TEE gateway** (AWS Nitro Enclaves / AMD SEV-SNP / Intel TDX) fanning encrypted RPCs out across **multiple untrusted GPU servers** on providers that do not support GPU TEEs (giving end-user phones/laptops a kilobyte-scale TLS stream with `0` local weights and `0 GB` key uploads).
+- **Client tradeoff vs. 1-RTT non-interactive FHE (Bel-0):**
+  - **1-RTT non-interactive FHE:** `~45 GB` one-time client evaluation-key upload + `45 GB/user` server storage, then **tens of MB client RAM and `~1.4 MB` wire** per 100-token query (`0` model weights on client).
+  - **`phantxm`:** **`0` to `14.8 MB`** ephemeral session keys (`<1 s` keygen), then **`259 MB` to `2.5 GB`** client skeleton RAM (`+1.4` to `4.0 GB` with a local BF16 drafter) and **hundreds of MB** of ciphertext wire traffic per query.
 
 ### Choosing Cheetah vs. BSGS: Ciphertext Traffic & Network RTT (Measured)
 
