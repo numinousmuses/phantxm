@@ -2023,5 +2023,668 @@
       "srv_ms_per_rpc": 3.86,
       "sample_text": "```python\nfrom typing import List\n\ndef merge_intervals(intervals: List[List[int]]) -> List[List[int]]:\n    \"\"\"\n    Merge overlapping intervals.\n\n    Args:\n        intervals: List of [start, end]"
     }
+  },
+  "dense_8b_qwen3_8b": {
+    "cheetah_strict_1xh100": {
+      "model_id": "Qwen/Qwen3-8B",
+      "scheme": "cheetah",
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "preset": "2limb",
+      "weight_bits": 8,
+      "act_bits": 8,
+      "num_gpus": 1,
+      "direct_gpu": true,
+      "use_half_ring": true,
+      "moe_mode": "all",
+      "decoy_pool": 32,
+      "build_s": 0.0,
+      "plaintext_ref_text": "",
+      "server_weights_mb": 7217.5,
+      "client_weights_mb": 1193.5,
+      "pre_ntt_ops": 145,
+      "pre_ntt_gb": 56.39,
+      "on_the_fly_ops": 0,
+      "local_lm_head": false,
+      "client_linear_count": 0,
+      "keygen_ms": 3.6,
+      "galois_keys_mb": 0.0,
+      "autoregressive": {
+        "text": "Fully homomorphic encryption allows computations to be performed on encrypted data without decrypting it, ensuring that sensitive information remains private during processing. This protects user privacy by keeping data encrypted throughout its lifecycle, even when it's being analyzed or processed by third parties.",
+        "prompt_tokens": 27,
+        "generated_tokens": 51,
+        "ttft_s": 0.7016748759999984,
+        "decode_s": 2.4840371669999968,
+        "tok_per_s": 20.531093768453292,
+        "keygen_ms": 3.6201940000069044,
+        "client_enc_ms": 178.5498319989074,
+        "client_dec_ms": 67.83197899986249,
+        "server_ms": 111.60428999994565,
+        "bytes_up_mb": 30725.98,
+        "bytes_down_mb": 86943.56,
+        "rpcs": 7395
+      },
+      "moe_modes": {},
+      "batch_scaling": {
+        "B1": {
+          "step_ms": 41.4,
+          "agg_tok_s": 24.13,
+          "per_stream_tok_s": 24.13
+        },
+        "B2": {
+          "step_ms": 72.9,
+          "agg_tok_s": 27.45,
+          "per_stream_tok_s": 13.72
+        },
+        "B4": {
+          "step_ms": 124.5,
+          "agg_tok_s": 32.13,
+          "per_stream_tok_s": 8.03
+        },
+        "B8": {
+          "step_ms": 227.1,
+          "agg_tok_s": 35.22,
+          "per_stream_tok_s": 4.4
+        },
+        "B16": {
+          "step_ms": 445.9,
+          "agg_tok_s": 35.88,
+          "per_stream_tok_s": 2.24
+        }
+      },
+      "elapsed_s": 145.3
+    },
+    "cheetah_1xh200": {
+      "model_id": "Qwen/Qwen3-8B",
+      "scheme": "cheetah",
+      "gpu_name": "NVIDIA H200",
+      "preset": "2limb",
+      "weight_bits": 8,
+      "act_bits": 8,
+      "num_gpus": 1,
+      "direct_gpu": true,
+      "use_half_ring": true,
+      "moe_mode": "oblivious",
+      "decoy_pool": 32,
+      "build_s": 116.89,
+      "plaintext_ref_text": "",
+      "server_weights_mb": 7217.5,
+      "client_weights_mb": 1193.5,
+      "pre_ntt_ops": 145,
+      "pre_ntt_gb": 56.39,
+      "on_the_fly_ops": 0,
+      "local_lm_head": false,
+      "client_linear_count": 0,
+      "keygen_ms": 8.1,
+      "galois_keys_mb": 0.0,
+      "autoregressive": {
+        "text": "Fully homomorphic encryption allows computations to be performed on encrypted data without decrypting it, ensuring that sensitive information remains private during processing. This protects user privacy by keeping data encrypted throughout its lifecycle, even when it's being analyzed or processed by third parties.",
+        "prompt_tokens": 27,
+        "generated_tokens": 51,
+        "ttft_s": 0.552430792999985,
+        "decode_s": 2.422444675999998,
+        "tok_per_s": 21.0531123807593,
+        "keygen_ms": 8.05105500000991,
+        "client_enc_ms": 231.22811399923648,
+        "client_dec_ms": 83.78362299902165,
+        "server_ms": 117.12716200207751,
+        "bytes_up_mb": 30725.98,
+        "bytes_down_mb": 86943.56,
+        "rpcs": 7395
+      },
+      "moe_modes": {},
+      "batch_scaling": {
+        "B1": {
+          "step_ms": 48.6,
+          "agg_tok_s": 20.56,
+          "per_stream_tok_s": 20.56
+        },
+        "B2": {
+          "step_ms": 69.0,
+          "agg_tok_s": 28.98,
+          "per_stream_tok_s": 14.49
+        },
+        "B4": {
+          "step_ms": 120.3,
+          "agg_tok_s": 33.24,
+          "per_stream_tok_s": 8.31
+        },
+        "B8": {
+          "step_ms": 221.5,
+          "agg_tok_s": 36.13,
+          "per_stream_tok_s": 4.52
+        },
+        "B16": {
+          "step_ms": 442.6,
+          "agg_tok_s": 36.15,
+          "per_stream_tok_s": 2.26
+        }
+      }
+    },
+    "perplexity": {
+      "model_id": "Qwen/Qwen3-8B",
+      "scheme": "cheetah",
+      "moe_mode": "oblivious",
+      "eval_tokens": 243,
+      "bf16_ppl": 9.946,
+      "encrypted_ppl": 9.987,
+      "ppl_delta": 0.041,
+      "mean_logit_cosine_sim": 0.97561,
+      "top1_token_agreement_pct": 87.6,
+      "enc_top1_in_bf16_top5_pct": 99.17
+    },
+    "wan_speculative": {
+      "model_id": "Qwen/Qwen3-8B",
+      "draft_model_id": "Qwen/Qwen3-0.6B",
+      "moe_mode": "oblivious",
+      "raw_rpcs_per_verify_step": 145,
+      "pipelined_rpcs_per_verify_step": 145,
+      "bsgs_wire_mb_per_tok_modswitched": {
+        "up_mb": 6.36,
+        "down_raw_mb": 23.32,
+        "down_modswitched_mb": 11.66
+      },
+      "workloads": {
+        "qa_privacy": {
+          "K6": {
+            "generated_tokens": 72,
+            "verify_steps": 25,
+            "avg_tokens_per_step": 2.88,
+            "accept_rate_pct": 32.6,
+            "direct_gpu_tok_s": 5.14,
+            "links": {
+              "colocated_0.1ms_100G": {
+                "tok_per_s": 8.09,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 0.36,
+                "wire_s": 0.25,
+                "gpu_s": 8.28
+              },
+              "same_region_1ms_10G": {
+                "tok_per_s": 4.99,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 3.62,
+                "wire_s": 2.52,
+                "gpu_s": 8.28
+              },
+              "metro_wan_5ms_2G": {
+                "tok_per_s": 1.85,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 18.12,
+                "wire_s": 12.62,
+                "gpu_s": 8.28
+              },
+              "intercity_10ms_1G": {
+                "tok_per_s": 1.03,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 36.25,
+                "wire_s": 25.23,
+                "gpu_s": 8.28
+              },
+              "us_east_1_to_2_16ms_1G": {
+                "tok_per_s": 0.79,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 58.0,
+                "wire_s": 25.23,
+                "gpu_s": 8.28
+              },
+              "cross_country_20ms_1G": {
+                "tok_per_s": 0.68,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 72.5,
+                "wire_s": 25.23,
+                "gpu_s": 8.28
+              },
+              "tokyo_virginia_150ms_1G": {
+                "tok_per_s": 0.12,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 543.75,
+                "wire_s": 25.23,
+                "gpu_s": 8.28
+              }
+            }
+          },
+          "K10": {
+            "generated_tokens": 72,
+            "verify_steps": 24,
+            "avg_tokens_per_step": 3.0,
+            "accept_rate_pct": 21.6,
+            "direct_gpu_tok_s": 5.21,
+            "links": {
+              "colocated_0.1ms_100G": {
+                "tok_per_s": 7.15,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 0.35,
+                "wire_s": 0.38,
+                "gpu_s": 9.33
+              },
+              "same_region_1ms_10G": {
+                "tok_per_s": 4.33,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 3.48,
+                "wire_s": 3.81,
+                "gpu_s": 9.33
+              },
+              "metro_wan_5ms_2G": {
+                "tok_per_s": 1.57,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 17.4,
+                "wire_s": 19.03,
+                "gpu_s": 9.33
+              },
+              "intercity_10ms_1G": {
+                "tok_per_s": 0.88,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 34.8,
+                "wire_s": 38.07,
+                "gpu_s": 9.33
+              },
+              "us_east_1_to_2_16ms_1G": {
+                "tok_per_s": 0.7,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 55.68,
+                "wire_s": 38.07,
+                "gpu_s": 9.33
+              },
+              "cross_country_20ms_1G": {
+                "tok_per_s": 0.62,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 69.6,
+                "wire_s": 38.07,
+                "gpu_s": 9.33
+              },
+              "tokyo_virginia_150ms_1G": {
+                "tok_per_s": 0.13,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 522.0,
+                "wire_s": 38.07,
+                "gpu_s": 9.33
+              }
+            }
+          }
+        },
+        "code_python": {
+          "K6": {
+            "generated_tokens": 72,
+            "verify_steps": 14,
+            "avg_tokens_per_step": 5.14,
+            "accept_rate_pct": 70.7,
+            "direct_gpu_tok_s": 12.95,
+            "links": {
+              "colocated_0.1ms_100G": {
+                "tok_per_s": 17.35,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 0.2,
+                "wire_s": 0.14,
+                "gpu_s": 3.81
+              },
+              "same_region_1ms_10G": {
+                "tok_per_s": 9.93,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 2.03,
+                "wire_s": 1.41,
+                "gpu_s": 3.81
+              },
+              "metro_wan_5ms_2G": {
+                "tok_per_s": 3.43,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 10.15,
+                "wire_s": 7.07,
+                "gpu_s": 3.81
+              },
+              "intercity_10ms_1G": {
+                "tok_per_s": 1.88,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 20.3,
+                "wire_s": 14.13,
+                "gpu_s": 3.81
+              },
+              "us_east_1_to_2_16ms_1G": {
+                "tok_per_s": 1.43,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 32.48,
+                "wire_s": 14.13,
+                "gpu_s": 3.81
+              },
+              "cross_country_20ms_1G": {
+                "tok_per_s": 1.23,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 40.6,
+                "wire_s": 14.13,
+                "gpu_s": 3.81
+              },
+              "tokyo_virginia_150ms_1G": {
+                "tok_per_s": 0.22,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 304.5,
+                "wire_s": 14.13,
+                "gpu_s": 3.81
+              }
+            }
+          },
+          "K10": {
+            "generated_tokens": 72,
+            "verify_steps": 13,
+            "avg_tokens_per_step": 5.54,
+            "accept_rate_pct": 49.2,
+            "direct_gpu_tok_s": 9.74,
+            "links": {
+              "colocated_0.1ms_100G": {
+                "tok_per_s": 12.99,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 0.19,
+                "wire_s": 0.21,
+                "gpu_s": 5.15
+              },
+              "same_region_1ms_10G": {
+                "tok_per_s": 7.92,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 1.89,
+                "wire_s": 2.06,
+                "gpu_s": 5.15
+              },
+              "metro_wan_5ms_2G": {
+                "tok_per_s": 2.89,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 9.43,
+                "wire_s": 10.31,
+                "gpu_s": 5.15
+              },
+              "intercity_10ms_1G": {
+                "tok_per_s": 1.61,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 18.85,
+                "wire_s": 20.62,
+                "gpu_s": 5.15
+              },
+              "us_east_1_to_2_16ms_1G": {
+                "tok_per_s": 1.29,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 30.16,
+                "wire_s": 20.62,
+                "gpu_s": 5.15
+              },
+              "cross_country_20ms_1G": {
+                "tok_per_s": 1.13,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 37.7,
+                "wire_s": 20.62,
+                "gpu_s": 5.15
+              },
+              "tokyo_virginia_150ms_1G": {
+                "tok_per_s": 0.23,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 282.75,
+                "wire_s": 20.62,
+                "gpu_s": 5.15
+              }
+            }
+          }
+        },
+        "rag_summary": {
+          "K6": {
+            "generated_tokens": 72,
+            "verify_steps": 17,
+            "avg_tokens_per_step": 4.24,
+            "accept_rate_pct": 53.9,
+            "direct_gpu_tok_s": 8.23,
+            "links": {
+              "colocated_0.1ms_100G": {
+                "tok_per_s": 10.47,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 0.25,
+                "wire_s": 0.17,
+                "gpu_s": 6.46
+              },
+              "same_region_1ms_10G": {
+                "tok_per_s": 6.77,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 2.46,
+                "wire_s": 1.72,
+                "gpu_s": 6.46
+              },
+              "metro_wan_5ms_2G": {
+                "tok_per_s": 2.63,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 12.33,
+                "wire_s": 8.58,
+                "gpu_s": 6.46
+              },
+              "intercity_10ms_1G": {
+                "tok_per_s": 1.49,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 24.65,
+                "wire_s": 17.16,
+                "gpu_s": 6.46
+              },
+              "us_east_1_to_2_16ms_1G": {
+                "tok_per_s": 1.14,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 39.44,
+                "wire_s": 17.16,
+                "gpu_s": 6.46
+              },
+              "cross_country_20ms_1G": {
+                "tok_per_s": 0.99,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 49.3,
+                "wire_s": 17.16,
+                "gpu_s": 6.46
+              },
+              "tokyo_virginia_150ms_1G": {
+                "tok_per_s": 0.18,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 369.75,
+                "wire_s": 17.16,
+                "gpu_s": 6.46
+              }
+            }
+          },
+          "K10": {
+            "generated_tokens": 72,
+            "verify_steps": 15,
+            "avg_tokens_per_step": 4.8,
+            "accept_rate_pct": 40.1,
+            "direct_gpu_tok_s": 8.46,
+            "links": {
+              "colocated_0.1ms_100G": {
+                "tok_per_s": 11.28,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 0.22,
+                "wire_s": 0.24,
+                "gpu_s": 5.93
+              },
+              "same_region_1ms_10G": {
+                "tok_per_s": 6.87,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 2.18,
+                "wire_s": 2.38,
+                "gpu_s": 5.93
+              },
+              "metro_wan_5ms_2G": {
+                "tok_per_s": 2.51,
+                "beats_bel0_1.7tps": true,
+                "rtt_s": 10.88,
+                "wire_s": 11.9,
+                "gpu_s": 5.93
+              },
+              "intercity_10ms_1G": {
+                "tok_per_s": 1.4,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 21.75,
+                "wire_s": 23.79,
+                "gpu_s": 5.93
+              },
+              "us_east_1_to_2_16ms_1G": {
+                "tok_per_s": 1.12,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 34.8,
+                "wire_s": 23.79,
+                "gpu_s": 5.93
+              },
+              "cross_country_20ms_1G": {
+                "tok_per_s": 0.98,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 43.5,
+                "wire_s": 23.79,
+                "gpu_s": 5.93
+              },
+              "tokyo_virginia_150ms_1G": {
+                "tok_per_s": 0.2,
+                "beats_bel0_1.7tps": false,
+                "rtt_s": 326.25,
+                "wire_s": 23.79,
+                "gpu_s": 5.93
+              }
+            }
+          }
+        }
+      }
+    },
+    "isolated_ws_16c_cpu": {
+      "model_id": "Qwen/Qwen3-8B",
+      "draft_model_id": "Qwen/Qwen3-0.6B",
+      "isolated_cpu_client_cuda_visible": false,
+      "cpu_threads": 16,
+      "tie_word_embeddings": false,
+      "client_weights_disk_mb": 1193.5,
+      "skeleton_bf16_tensor_mb": 1187.6,
+      "drafter_bf16_tensor_mb": 1136.9,
+      "rss_python_base_mb": 3103.9,
+      "rss_client_skeleton_mb": 4794.6,
+      "rss_client_with_drafter_mb": 6313.6,
+      "generated_text": "Homomorphic encryption keeps data private by allowing computations to be performed on encrypted data without",
+      "loopback_ws_encrypted_lm_head_tok_s": 1.31,
+      "loopback_ws_tok_s": 1.3,
+      "ar_b1_by_rtt": {
+        "0.1ms": {
+          "generated_tokens": 16,
+          "wall_tok_per_s": 1.3,
+          "ttft_s": 4.157,
+          "client_enc_ms_per_step": 100.5,
+          "client_dec_ms_per_step": 69.0,
+          "server_ms_per_step": 142.8,
+          "ws_rpcs_per_step": 145.0,
+          "ws_up_mb_per_step": 16.33,
+          "ws_down_modsw_mb_per_step": 26.55,
+          "sample_text": "Homomorphic encryption keeps data private by allowing computations to be performed on encrypted data without"
+        },
+        "1.0ms": {
+          "generated_tokens": 16,
+          "wall_tok_per_s": 1.31,
+          "ttft_s": 4.928,
+          "client_enc_ms_per_step": 101.0,
+          "client_dec_ms_per_step": 67.1,
+          "server_ms_per_step": 142.9,
+          "ws_rpcs_per_step": 145.0,
+          "ws_up_mb_per_step": 16.33,
+          "ws_down_modsw_mb_per_step": 26.55,
+          "sample_text": ""
+        },
+        "5.0ms": {
+          "generated_tokens": 8,
+          "wall_tok_per_s": 0.71,
+          "ttft_s": 5.026,
+          "client_enc_ms_per_step": 116.4,
+          "client_dec_ms_per_step": 90.3,
+          "server_ms_per_step": 184.9,
+          "ws_rpcs_per_step": 145.0,
+          "ws_up_mb_per_step": 24.81,
+          "ws_down_modsw_mb_per_step": 39.79,
+          "sample_text": ""
+        }
+      },
+      "spec_k5_cpu_drafter_by_rtt": {
+        "0.1ms": {
+          "generated_tokens": 48,
+          "verify_steps": 9,
+          "avg_tokens_per_step": 5.33,
+          "accept_rate_pct": 86.4,
+          "wall_tok_per_s": 3.19,
+          "draft_s_total": 0.0,
+          "verify_s_total": 0.0,
+          "client_enc_ms_per_step": 250.5,
+          "client_dec_ms_per_step": 205.5,
+          "server_ms_per_step": 364.5,
+          "ws_rpcs": 1450,
+          "ws_up_mb": 582.78,
+          "ws_down_modsw_mb": 967.17
+        },
+        "1.0ms": {
+          "generated_tokens": 48,
+          "verify_steps": 9,
+          "avg_tokens_per_step": 5.33,
+          "accept_rate_pct": 86.4,
+          "wall_tok_per_s": 3.11,
+          "draft_s_total": 0.0,
+          "verify_s_total": 0.0,
+          "client_enc_ms_per_step": 255.8,
+          "client_dec_ms_per_step": 215.6,
+          "server_ms_per_step": 364.9,
+          "ws_rpcs": 1450,
+          "ws_up_mb": 582.78,
+          "ws_down_modsw_mb": 967.17
+        },
+        "5.0ms": {
+          "generated_tokens": 48,
+          "verify_steps": 9,
+          "avg_tokens_per_step": 5.33,
+          "accept_rate_pct": 86.4,
+          "wall_tok_per_s": 2.23,
+          "draft_s_total": 0.0,
+          "verify_s_total": 0.0,
+          "client_enc_ms_per_step": 267.1,
+          "client_dec_ms_per_step": 232.5,
+          "server_ms_per_step": 363.1,
+          "ws_rpcs": 1450,
+          "ws_up_mb": 582.78,
+          "ws_down_modsw_mb": 967.17
+        },
+        "10.0ms": {
+          "generated_tokens": 48,
+          "verify_steps": 9,
+          "avg_tokens_per_step": 5.33,
+          "accept_rate_pct": 86.4,
+          "wall_tok_per_s": 1.77,
+          "draft_s_total": 0.0,
+          "verify_s_total": 0.0,
+          "client_enc_ms_per_step": 267.6,
+          "client_dec_ms_per_step": 235.1,
+          "server_ms_per_step": 367.5,
+          "ws_rpcs": 1450,
+          "ws_up_mb": 582.78,
+          "ws_down_modsw_mb": 967.17
+        },
+        "16.0ms": {
+          "generated_tokens": 48,
+          "verify_steps": 9,
+          "avg_tokens_per_step": 5.33,
+          "accept_rate_pct": 86.4,
+          "wall_tok_per_s": 1.4,
+          "draft_s_total": 0.0,
+          "verify_s_total": 0.0,
+          "client_enc_ms_per_step": 249.5,
+          "client_dec_ms_per_step": 214.7,
+          "server_ms_per_step": 368.7,
+          "ws_rpcs": 1450,
+          "ws_up_mb": 582.78,
+          "ws_down_modsw_mb": 967.17
+        },
+        "20.0ms": {
+          "generated_tokens": 48,
+          "verify_steps": 9,
+          "avg_tokens_per_step": 5.33,
+          "accept_rate_pct": 86.4,
+          "wall_tok_per_s": 1.19,
+          "draft_s_total": 0.0,
+          "verify_s_total": 0.0,
+          "client_enc_ms_per_step": 269.9,
+          "client_dec_ms_per_step": 238.0,
+          "server_ms_per_step": 370.6,
+          "ws_rpcs": 1450,
+          "ws_up_mb": 582.78,
+          "ws_down_modsw_mb": 967.17
+        }
+      }
+    }
   }
 }

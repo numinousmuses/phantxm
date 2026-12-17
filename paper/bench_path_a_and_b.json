@@ -1,0 +1,196 @@
+{
+  "benchmark_date": "2026-12-14",
+  "target_model": "Qwen/Qwen3-8B",
+  "path_a_2server_gpu_fss": {
+    "gpus": [
+      "NVIDIA H100 80GB HBM3",
+      "NVIDIA H100 80GB HBM3"
+    ],
+    "trust_model": "2 non-colluding GPU servers (1-of-2 honest), 1-RTT thin client, 0 TEEs, unmodified weights",
+    "perplexity_and_parity_243tok": {
+      "model_id": "Qwen/Qwen3-8B",
+      "eval_tokens": 243,
+      "bf16_ppl": 9.946,
+      "fss_2pc_ppl": 10.022,
+      "ppl_delta": 0.075,
+      "mean_logit_cosine_sim": 0.99941,
+      "top1_token_agreement_pct": 96.69,
+      "enc_top1_in_bf16_top5_pct": 100.0,
+      "eval_wall_s": 156.24,
+      "protocol_stats": {
+        "client_keygen_ms": 2.205,
+        "client_dpf_uplink_kb_per_server": 75.25,
+        "client_downlink_token_share_bytes": 1944,
+        "inter_server_rounds_per_pass": 1484,
+        "inter_server_mb_per_dir": 17555.617,
+        "wire_shannon_entropy_bits_per_byte": 7.9907,
+        "server0_share_entropy_bits_per_byte": 7.9986,
+        "offline_keygen_ms": 88838.72
+      }
+    },
+    "isolated_2proc_tcp_benchmark": {
+      "model_id": "Qwen/Qwen3-8B",
+      "prompt_tokens": 8,
+      "decode_steps": 6,
+      "client_1rtt_keygen_ms": 0.69,
+      "client_1rtt_uplink_kb_per_server": 2.48,
+      "client_1rtt_downlink_bytes": 96,
+      "client_weights_mb": 0.0,
+      "client_eval_keys_mb": 0.0,
+      "server0_vram_gb": 46.16,
+      "server1_vram_gb": 46.16,
+      "offline_fss_keygen_ms_per_tok": 1213.29,
+      "greedy_token_match": "6/6",
+      "topology_sweep": [
+        {
+          "inter_server_rtt_ms": 0.0,
+          "inter_server_bw_gbps": 100.0,
+          "ttft_s": 6.654,
+          "prefill_rounds": 1120,
+          "prefill_inter_server_mb": 403.5,
+          "ar_b1_tok_s": 0.72,
+          "ar_b1_ms_per_tok": 1390.5,
+          "decode_rounds_per_tok": 1229.0,
+          "decode_inter_server_mb_per_tok": 81.25,
+          "batched_8tok_pass_ms": 7124.5,
+          "batched_8tok_throughput_tok_s": 1.12,
+          "lookahead_8w_est_tok_s_at_4p6_accept": 0.65,
+          "wire_entropy_bits_per_byte": 7.756
+        },
+        {
+          "inter_server_rtt_ms": 0.05,
+          "inter_server_bw_gbps": 25.0,
+          "ttft_s": 7.396,
+          "prefill_rounds": 1120,
+          "prefill_inter_server_mb": 403.5,
+          "ar_b1_tok_s": 0.54,
+          "ar_b1_ms_per_tok": 1863.3,
+          "decode_rounds_per_tok": 1229.0,
+          "decode_inter_server_mb_per_tok": 81.25,
+          "batched_8tok_pass_ms": 6707.2,
+          "batched_8tok_throughput_tok_s": 1.19,
+          "lookahead_8w_est_tok_s_at_4p6_accept": 0.69,
+          "wire_entropy_bits_per_byte": 7.756
+        },
+        {
+          "inter_server_rtt_ms": 0.25,
+          "inter_server_bw_gbps": 25.0,
+          "ttft_s": 7.12,
+          "prefill_rounds": 1120,
+          "prefill_inter_server_mb": 403.5,
+          "ar_b1_tok_s": 0.39,
+          "ar_b1_ms_per_tok": 2570.5,
+          "decode_rounds_per_tok": 1229.0,
+          "decode_inter_server_mb_per_tok": 81.25,
+          "batched_8tok_pass_ms": 6794.9,
+          "batched_8tok_throughput_tok_s": 1.18,
+          "lookahead_8w_est_tok_s_at_4p6_accept": 0.68,
+          "wire_entropy_bits_per_byte": 7.756
+        },
+        {
+          "inter_server_rtt_ms": 0.8,
+          "inter_server_bw_gbps": 10.0,
+          "ttft_s": 6.857,
+          "prefill_rounds": 1120,
+          "prefill_inter_server_mb": 403.5,
+          "ar_b1_tok_s": 0.37,
+          "ar_b1_ms_per_tok": 2698.6,
+          "decode_rounds_per_tok": 1229.0,
+          "decode_inter_server_mb_per_tok": 81.25,
+          "batched_8tok_pass_ms": 6881.6,
+          "batched_8tok_throughput_tok_s": 1.16,
+          "lookahead_8w_est_tok_s_at_4p6_accept": 0.67,
+          "wire_entropy_bits_per_byte": 7.756
+        },
+        {
+          "inter_server_rtt_ms": 2.0,
+          "inter_server_bw_gbps": 10.0,
+          "ttft_s": 7.597,
+          "prefill_rounds": 1120,
+          "prefill_inter_server_mb": 403.5,
+          "ar_b1_tok_s": 0.33,
+          "ar_b1_ms_per_tok": 3047.9,
+          "decode_rounds_per_tok": 1229.0,
+          "decode_inter_server_mb_per_tok": 81.25,
+          "batched_8tok_pass_ms": 7456.0,
+          "batched_8tok_throughput_tok_s": 1.07,
+          "lookahead_8w_est_tok_s_at_4p6_accept": 0.62,
+          "wire_entropy_bits_per_byte": 7.756
+        }
+      ]
+    }
+  },
+  "path_b_1server_rns_ckks": {
+    "gpus": [
+      "NVIDIA H100 80GB HBM3"
+    ],
+    "trust_model": "1 untrusted GPU server, 1-RTT thin client, 0 TEEs, >132-bit PQ RNS-CKKS (N=65536)",
+    "ckks_silicon_benchmark": {
+      "N": 65536,
+      "slots": 32768,
+      "num_q_limbs": 26,
+      "dnum": 4,
+      "log2_qp_bits": 1361.0,
+      "log2_qpp_aux_bits": 1676.0,
+      "pq_security_bits": ">132-bit (log2(QPP_aux) <= 1770 at N=65536)",
+      "seeded_2gen_keys": {
+        "num_uploaded_keys": 10,
+        "client_keygen_s": 1.8,
+        "client_upload_mb": 617.06,
+        "bel0_published_eval_keys_gb": 45.0,
+        "compression_vs_bel0_x": 74.7,
+        "gpu_derive_3hop_ms": 98.05,
+        "derived_3hop_rotation_max_err": 4.7583749718249635e-09
+      },
+      "empty_slot_bsgs_matmul": {
+        "matrix_shape": "4096x4096",
+        "K_packed_tokens": 8,
+        "bsgs_g_baby": 64,
+        "bsgs_b_giant": 64,
+        "k1_single_token_ms": 358.5,
+        "k8_packed_8tokens_ms": 357.2,
+        "k8_vs_k1_overhead_ratio": 0.996,
+        "k8_max_abs_err": 1.1602642846497702e-08,
+        "k8_mean_cosine_sim": 1.0
+      },
+      "encrypted_eagle_tree_mux": {
+        "K_candidates": 8,
+        "mux_ms": 77.13,
+        "selected_token_state_max_err": 2.783367273195836e-05
+      },
+      "rns_ckks_bootstrap": {
+        "total_bootstrap_ms": 304.0,
+        "modraise_ms": 0.65,
+        "coeffs_to_slots_ms": 154.6,
+        "chebyshev_evalmod_ms": 57.65,
+        "slots_to_coeffs_ms": 91.11,
+        "remaining_levels_after_boot": 9,
+        "evalmod_wrap_removal_max_err": 6.302944370094321e-05
+      },
+      "qwen8b_layer_component_ms": {
+        "linear_11p5_bsgs_blocks_ms": 4107.84,
+        "poly_nonlinearities_12muls_ms": 42.67
+      }
+    },
+    "poly_self_distillation": {
+      "distill_steps": 160,
+      "distill_wall_s": 38.6,
+      "eval_tokens": 243,
+      "bf16_teacher_ppl": 9.947,
+      "zeroshot_pure_poly_ppl": 2097033.087,
+      "distilled_pure_poly_ppl": 67296.098,
+      "ckks_encrypted_noisy_ppl": 67298.729,
+      "mean_logit_cosine_sim": -0.22229,
+      "top1_token_agreement_pct": 0.41,
+      "enc_top1_in_bf16_top5_pct": 1.24
+    },
+    "end_to_end_1server_throughput": {
+      "unmodified_ckks_1xh100_pass_s": 185.32,
+      "unmodified_ckks_1xh100_tok_s": 0.005,
+      "poly_distilled_b1_1xh100_pass_s": 165.83,
+      "poly_distilled_b1_1xh100_tok_s": 0.006,
+      "poly_distilled_k8_eagle_1xh100_pass_s": 198.16,
+      "ideal_tau5_k8_eagle_1xh100_tok_s": 0.025
+    }
+  }
+}

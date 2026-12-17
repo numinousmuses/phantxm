@@ -82,6 +82,7 @@ def _setup_cuda_env() -> None:
     os.environ["HF_HOME"] = "/vol/hf_cache"
     os.environ["TORCH_EXTENSIONS_DIR"] = "/vol/torch_ext"
     os.environ["TORCH_CUDA_ARCH_LIST"] = "9.0"
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     print(f"[ENV] torch={torch.__version__}, cuda={torch.version.cuda}, gpus={torch.cuda.device_count()}")
 
 
@@ -748,7 +749,7 @@ def _run_suite_impl(configs_json: str, label: str, default_gpus: int) -> dict:
 
 @app.function(
     image=image,
-    gpu="H100",
+    gpu="H100!",
     timeout=1800,
     volumes={"/vol": vol},
 )
@@ -931,6 +932,188 @@ def bench_isolated_ws_1xh100() -> dict:
 @app.function(
     image=image,
     gpu="H100",
+    cpu=16.0,
+    memory=65536,
+    timeout=2400,
+    volumes={"/vol": vol},
+)
+def bench_dense8b_1xh100() -> dict:
+    """Complete 1x H100 benchmark for Dense 8B (Qwen/Qwen3-8B + Qwen/Qwen3-0.6B drafter):
+    1) Cheetah v4 B=1 & B=8 E2E throughput + prefill + entropy
+    2) Teacher-forced Perplexity & Logit Parity vs. BF16
+    3) Non-colocated WAN Speculative (0.1, 1, 5, 10, 16, 20, 150 ms)
+    4) Isolated 16-core CPU Client (`CUDA_VISIBLE_DEVICES=''`) <-> H100 live WebSocket (0.1..20 ms)
+    """
+    import gc
+    import torch
+
+    _setup_cuda_env()
+    from phantxm.bench_e2e import run_model_e2e_benchmark
+    from phantxm.bench_paper import (
+        bench_live_two_process_websocket,
+        bench_non_colocated_wan_speculative,
+        eval_perplexity_and_logit_parity,
+    )
+
+    t0 = time.perf_counter()
+    mid = "Qwen/Qwen3-8B"
+    did = "Qwen/Qwen3-0.6B"
+
+    print("[DENSE-8B 1/4] Running Cheetah v4 B=1 & B=8 E2E benchmark...", flush=True)
+    e2e = run_model_e2e_benchmark(
+        model_id=mid,
+        bundle_root="/vol/bundles",
+        max_new_tokens=64,
+        preset="2limb",
+        direct_gpu=True,
+        num_gpus=1,
+        cache_lm_head=True,
+        bench_batch_sizes=True,
+        scheme="cheetah",
+        on_build_complete=vol.commit,
+    )
+    vol.commit()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    print("[DENSE-8B 2/4] Running teacher-forced Perplexity & Logit Parity vs. BF16...", flush=True)
+    ppl = eval_perplexity_and_logit_parity(mid, "/vol/bundles", scheme="cheetah", moe_mode="oblivious")
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    print("[DENSE-8B 3/4] Running non-colocated WAN speculative benchmark...", flush=True)
+    wan = bench_non_colocated_wan_speculative(
+        mid, did, "/vol/bundles", moe_mode="oblivious", draft_k_list=(6, 10), max_new_tokens=72
+    )
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    print("[DENSE-8B 4/4] Running strictly isolated 16-core CPU client live WebSocket benchmark...", flush=True)
+    iso_ws = bench_live_two_process_websocket(mid, did, "/vol/bundles", port=18955)
+    vol.commit()
+
+    return {
+        "model_id": mid,
+        "draft_model_id": did,
+        "cheetah_1xh100": e2e,
+        "perplexity": ppl,
+        "wan_speculative": wan,
+        "isolated_ws": iso_ws,
+        "wall_s": round(time.perf_counter() - t0, 1),
+    }
+
+
+@app.function(
+    image=image,
+    gpu="H100!:2",
+    cpu=16.0,
+    memory=131072,
+    timeout=2400,
+    volumes={"/vol": vol},
+)
+def bench_path_a_2xh100(run_ppl: bool = True) -> dict:
+    """Path A: 2-Server Non-Colluding GPU FSS + INT8 Tensor-Core Ring64 on 2 physical H100s (1-RTT Client)."""
+    import gc
+    import torch
+
+    _setup_cuda_env()
+    gpu_names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    print(f"[PATH-A GPUs] {gpu_names}", flush=True)
+
+    from phantxm.bench_paper import EVAL_PASSAGES
+    from phantxm.fss_2pc.primitives import get_fss_cuda_ext
+    from phantxm.fss_2pc.runtime import bench_path_a_isolated_2proc, eval_path_a_perplexity_and_parity
+
+    t0 = time.perf_counter()
+    get_fss_cuda_ext()
+
+    # 1-second multi-GPU (cuda:0 + cuda:1) vs CPU bit-exact FSS kernel self-test!
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from phantxm.fss_2pc.runtime import FSSSinglePartyEngine, run_2party_lockstep_forward
+    toy_cfg = Qwen3Config(
+        vocab_size=256, hidden_size=128, intermediate_size=256,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+    )
+    torch.manual_seed(123)
+    toy_m = Qwen3ForCausalLM(toy_cfg).eval().to("cuda:0", dtype=torch.bfloat16)
+    toy_ids = torch.tensor([[5, 19, 44, 71]], dtype=torch.long)
+    with torch.no_grad():
+        toy_ref = toy_m(input_ids=toy_ids.to("cuda:0"), use_cache=False).logits[0].float().cpu()
+    te0 = FSSSinglePartyEngine(0, toy_m, torch.device("cuda:0"))
+    te1 = FSSSinglePartyEngine(1, toy_m.to("cuda:1"), torch.device("cuda:1"))
+    toy_fss, _ = run_2party_lockstep_forward(te0, te1, toy_ids, use_cache=False, seed=77)
+    toy_cos = float(torch.nn.functional.cosine_similarity(toy_ref, toy_fss.cpu(), dim=-1).min().item())
+    print(f"[PATH-A MULTI-GPU SELF-TEST] cuda:0 <-> cuda:1 min_cos_sim={toy_cos:.6f}", flush=True)
+    assert toy_cos > 0.995, f"Multi-GPU FSS self-test failed: {toy_cos}"
+    del toy_m, te0, te1, toy_fss
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    mid = "Qwen/Qwen3-8B"
+    ppl = None
+    if run_ppl:
+        print("[PATH-A 1/2] Evaluating 255-token Perplexity & Logit Parity on unmodified Qwen/Qwen3-8B...", flush=True)
+        ppl = eval_path_a_perplexity_and_parity(mid, EVAL_PASSAGES[0], dev0_str="cuda:0", dev1_str="cuda:1")
+        print(f"[PATH-A PPL DONE] {json.dumps(ppl)}", flush=True)
+        Path("/vol/path_a_ppl_qwen3_8b.json").write_text(json.dumps(ppl, indent=2))
+        vol.commit()
+        gc.collect()
+        torch.cuda.empty_cache()
+    elif Path("/vol/path_a_ppl_qwen3_8b.json").exists():
+        ppl = json.loads(Path("/vol/path_a_ppl_qwen3_8b.json").read_text())
+
+    print("[PATH-A 2/2] Running isolated 2-process TCP socket benchmark across cross-cloud fiber RTTs...", flush=True)
+    iso = bench_path_a_isolated_2proc(mid, decode_steps=6, batch_b8_steps=1, port=19455)
+    vol.commit()
+
+    return {
+        "path": "Path A: 2-Server Non-Colluding GPU FSS (1-RTT Client, Unmodified Qwen3-8B)",
+        "gpus": gpu_names,
+        "perplexity": ppl,
+        "isolated_2proc_benchmark": iso,
+        "wall_s": round(time.perf_counter() - t0, 1),
+    }
+
+
+@app.function(
+    image=image,
+    gpu="H100!",
+    cpu=12.0,
+    memory=98304,
+    timeout=2400,
+    volumes={"/vol": vol},
+)
+def bench_path_b_1xh100() -> dict:
+    """Path B: 1-Server Non-Interactive RNS-CKKS (N=65536, 2-Gen Keys, K=8 Slot EAGLE, Pure-Poly Distill) on 1x H100."""
+    import torch
+
+    _setup_cuda_env()
+    gpu_names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    print(f"[PATH-B GPUs] {gpu_names}", flush=True)
+
+    from phantxm.bench_paper import EVAL_PASSAGES
+    from phantxm.ckks_1srv.ckks_engine import get_ckks_cuda_ext
+    from phantxm.ckks_1srv.poly_distill import run_poly_self_distillation_and_bench_path_b
+
+    t0 = time.perf_counter()
+    get_ckks_cuda_ext()
+    res = run_poly_self_distillation_and_bench_path_b(
+        model_id="Qwen/Qwen3-8B",
+        eval_passage=EVAL_PASSAGES[0],
+        distill_steps=160,
+        mtp_steps=120,
+        device="cuda:0",
+    )
+    vol.commit()
+    res["path"] = "Path B: 1-Server Non-Interactive RNS-CKKS + K=8 Empty-Slot EAGLE + Pure-Poly Distillation"
+    res["gpus"] = gpu_names
+    res["wall_s"] = round(time.perf_counter() - t0, 1)
+    return res
+
+
+@app.function(
+    image=image,
+    gpu="H100",
     cpu=8.0,
     memory=49152,
     timeout=900,
@@ -984,6 +1167,12 @@ def main(
         res = bench_paper_1xh100.remote()
     elif action == "bench_isolated_ws":
         res = bench_isolated_ws_1xh100.remote()
+    elif action == "bench_dense8b":
+        res = bench_dense8b_1xh100.remote()
+    elif action == "bench_path_a":
+        res = bench_path_a_2xh100.remote(run_ppl=not force)
+    elif action == "bench_path_b":
+        res = bench_path_b_1xh100.remote()
     elif action == "suite_1x":
         res = bench_suite_1xh100.remote(configs_json=configs_json)
     elif action == "suite_2x":

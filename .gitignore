@@ -15,3 +15,4 @@ bundles/
 .DS_Store
 *.so
 *.dylib
+*.log

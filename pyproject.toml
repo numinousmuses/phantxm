@@ -31,7 +31,6 @@ dev = [
 
 [project.urls]
 Homepage = "https://artifacts.jklo.dev/phantxm"
-Paper = "https://artifacts.jklo.dev/phantxm.pdf"
 Repository = "https://github.com/numinousmuses/phantxm"
 
 [project.scripts]

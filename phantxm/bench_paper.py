@@ -316,7 +316,9 @@ def bench_non_colocated_wan_speculative(
                 ("same_region_1ms_10G", 1.0, 10.0),
                 ("metro_wan_5ms_2G", 5.0, 2.0),
                 ("intercity_10ms_1G", 10.0, 1.0),
+                ("us_east_1_to_2_16ms_1G", 16.0, 1.0),
                 ("cross_country_20ms_1G", 20.0, 1.0),
+                ("tokyo_virginia_150ms_1G", 150.0, 1.0),
             ]:
                 rtt_s = steps * rpcs_per_step * (rtt_ms / 1000.0)
                 ser_s = wire_mb_modsw / (bw_gbps * 125.0)  # 1 Gbps = 125 MB/s
@@ -474,7 +476,7 @@ def _run_isolated_cpu_client_worker(
             "Write a clean Python function `merge_intervals(intervals: list[list[int]]) -> list[list[int]]`.",
         )
         spec_by_rtt = {}
-        for rtt in (0.1, 1.0, 5.0, 10.0, 20.0):
+        for rtt in (0.1, 1.0, 5.0, 10.0, 16.0, 20.0):
             ws.artificial_rtt_ms = rtt
             ws.bytes_up = ws.bytes_down = ws.rpc_count = 0
             ws.server_ms_total = ws.net_ms_total = 0.0
