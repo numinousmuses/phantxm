@@ -1,6 +1,6 @@
 # phantxm
 
-**[Research Post](https://artifacts.jklo.dev/phantxm)**
+**[Research Post]([https://artifacts.jklo.dev/phantxm](https://x.com/joshuaokolo_/status/2135786602765201581))**
 
 When you send prompts to an AI model today, those prompts run on third-party inference providers, like when you route requests through OpenRouter or any hosted API. Even when a provider promises zero data retention, breaches and logging leaks still happen, so your data is never fully safe once it hits someone else's server in plaintext.
 
