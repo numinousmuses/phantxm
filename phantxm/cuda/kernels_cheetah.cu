@@ -14,6 +14,8 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstring>
+#include <string>
 #include <vector>
 #include <mutex>
 
@@ -86,6 +88,52 @@ __device__ void chacha20_block_dev(const uint32_t key[8], uint32_t counter, uint
     }
     #pragma unroll
     for (int i = 0; i < 16; ++i) out[i] = s[i] + init[i];
+}
+
+// ----------------------------------------------------------------------------
+// Secret sampling (spec and NumPy reference: phantxm/crypto/sampling.py).
+// Errors and public seeds are ChaCha20 keystream under 32-byte keys the client
+// reads from the OS. State word 12 is the block counter, word 13 is zero,
+// word 14 is the stream index (the ciphertext) and word 15 is the domain tag.
+// The noise key is a separate OS draw from anything the server is sent.
+// ----------------------------------------------------------------------------
+struct ChaChaKey { uint32_t w[8]; };
+constexpr uint32_t DOMAIN_ENCRYPT_ERROR = 0x50485802u;
+constexpr uint32_t DOMAIN_PUBLIC_SEED = 0x50485804u;
+
+__device__ void chacha20_block_words_dev(
+    const uint32_t key[8], uint32_t counter, uint32_t index, uint32_t domain, uint32_t out[16]
+) {
+    uint32_t init[16] = {
+        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        counter, 0u, index, domain
+    };
+    uint32_t s[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) s[i] = init[i];
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        chacha_qr(s[0], s[4], s[8], s[12]);  chacha_qr(s[1], s[5], s[9], s[13]);
+        chacha_qr(s[2], s[6], s[10], s[14]); chacha_qr(s[3], s[7], s[11], s[15]);
+        chacha_qr(s[0], s[5], s[10], s[15]); chacha_qr(s[1], s[6], s[11], s[12]);
+        chacha_qr(s[2], s[7], s[8], s[13]);  chacha_qr(s[3], s[4], s[9], s[14]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) out[i] = s[i] + init[i];
+}
+
+// Centered binomial error, eta = 20: popcount of 20 bits minus popcount of 20 bits.
+__device__ __forceinline__ int32_t cbd20(uint32_t a, uint32_t b) {
+    return __popc(a & 0xFFFFFu) - __popc(b & 0xFFFFFu);
+}
+
+ChaChaKey chacha_key_from_bytes(const pybind11::bytes& py_key, const char* what) {
+    const std::string raw = static_cast<std::string>(py_key);
+    TORCH_CHECK(raw.size() == 32, what, " must be exactly 32 bytes from the OS CSPRNG, got ", raw.size());
+    ChaChaKey key;
+    std::memcpy(key.w, raw.data(), 32);  // little-endian words, as on every CUDA host
+    return key;
 }
 
 // ============================================================================
@@ -309,7 +357,7 @@ __global__ void cheetah_client_encrypt_kernel(
     uint32_t* __restrict__ c1_out,       // (B_tok * n_c, 2, N)
     const uint32_t* __restrict__ psi_br_q,
     const uint32_t* __restrict__ psi_br_shoup_q,
-    int K, int w_w, int n_c, float qmax, uint64_t rng_seed
+    int K, int w_w, int n_c, float qmax, ChaChaKey seed_key, ChaChaKey noise_key
 ) {
     __shared__ uint32_t smem[N];
     __shared__ int32_t smem_m[N];
@@ -320,22 +368,32 @@ __global__ void cheetah_client_encrypt_kernel(
     const int c = ct_id % n_c;
     const int tid = threadIdx.x;
 
-    // 1. Generate 32-byte ChaCha20 seed for this ciphertext (stored for exact wire compatibility!)
-    if (tid < 8) {
-        uint64_t h = splitmix64_dev(rng_seed ^ ((uint64_t)ct_id * 0x9E3779B97F4A7C15ULL + (uint64_t)tid * 1315423911ULL));
-        uint32_t kw = (uint32_t)h;
-        key_sh[tid] = kw;
-        uint8_t* sd = seeds_out + (size_t)ct_id * 32 + tid * 4;
-        sd[0] = (uint8_t)(kw & 0xFFu);
-        sd[1] = (uint8_t)((kw >> 8) & 0xFFu);
-        sd[2] = (uint8_t)((kw >> 16) & 0xFFu);
-        sd[3] = (uint8_t)((kw >> 24) & 0xFFu);
+    // 1. Public 32-byte seed of this ciphertext: the first eight words of block 0 of the
+    //    DOMAIN_PUBLIC_SEED stream of seed_key at index ct_id. The server receives it, so it is
+    //    keyed separately from the errors below.
+    if (tid == 0) {
+        uint32_t pub[16];
+        chacha20_block_words_dev(seed_key.w, 0u, (uint32_t)ct_id, DOMAIN_PUBLIC_SEED, pub);
+        uint8_t* sd = seeds_out + (size_t)ct_id * 32;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t kw = pub[i];
+            key_sh[i] = kw;
+            sd[4 * i + 0] = (uint8_t)(kw & 0xFFu);
+            sd[4 * i + 1] = (uint8_t)((kw >> 8) & 0xFFu);
+            sd[4 * i + 2] = (uint8_t)((kw >> 16) & 0xFFu);
+            sd[4 * i + 3] = (uint8_t)((kw >> 24) & 0xFFu);
+        }
     }
 
-    // 2. Quantize x[tok, c*w_w .. c*w_w+w_w-1] directly into coefficients 0..w_w-1 + discrete Gaussian noise!
+    // 2. Quantize x[tok, c*w_w .. c*w_w+w_w-1] directly into coefficients 0..w_w-1 and add the
+    //    centered binomial error. This thread owns block tid of the DOMAIN_ENCRYPT_ERROR stream of
+    //    noise_key at index ct_id, which covers its eight coefficients tid + 512 * iter.
     const float inv_scale = 1.0f / x_scales[tok];
     const float* x_row = x_fp32 + (size_t)tok * K + (size_t)c * w_w;
     const int rem_k = K - c * w_w;
+    uint32_t noise_words[16];
+    chacha20_block_words_dev(noise_key.w, (uint32_t)tid, (uint32_t)ct_id, DOMAIN_ENCRYPT_ERROR, noise_words);
 
     #pragma unroll
     for (int iter = 0; iter < 8; ++iter) {
@@ -346,8 +404,7 @@ __global__ void cheetah_client_encrypt_kernel(
             r = fminf(fmaxf(r, -qmax), qmax);
             m_c = (int32_t)r;
         }
-        uint64_t h = splitmix64_dev((rng_seed + 0x517CC1B727220A95ULL) ^ ((uint64_t)ct_id * 4099ULL + (uint64_t)i));
-        int32_t e = __popc((uint32_t)(h & 0xFFFFFu)) - __popc((uint32_t)((h >> 20) & 0xFFFFFu));
+        int32_t e = cbd20(noise_words[2 * iter], noise_words[2 * iter + 1]);
         smem_m[i] = m_c + (int32_t)T_PRIME * e;
     }
     __syncthreads();
@@ -841,8 +898,10 @@ torch::Tensor cheetah_lift_weights_packed60_cuda(
 std::vector<torch::Tensor> cheetah_client_encrypt_cuda(
     torch::Tensor x_in, int act_bits, int w_w,
     torch::Tensor s_ntt_q, torch::Tensor psi_br_q, torch::Tensor psi_br_shoup_q,
-    int64_t rng_seed, bool return_c1
+    pybind11::bytes seed_key_bytes, pybind11::bytes noise_key_bytes, bool return_c1
 ) {
+    const ChaChaKey seed_key = chacha_key_from_bytes(seed_key_bytes, "public seed key");
+    const ChaChaKey noise_key = chacha_key_from_bytes(noise_key_bytes, "noise key");
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     auto xf = x_in.contiguous().to(torch::kFloat32);
     const int B_tok = xf.size(0), K = xf.size(1);
@@ -869,7 +928,7 @@ std::vector<torch::Tensor> cheetah_client_encrypt_cuda(
         c1_ptr,
         reinterpret_cast<const uint32_t*>(psi_br_q.data_ptr<int32_t>()),
         reinterpret_cast<const uint32_t*>(psi_br_shoup_q.data_ptr<int32_t>()),
-        K, w_w, n_c, qmax, static_cast<uint64_t>(rng_seed)
+        K, w_w, n_c, qmax, seed_key, noise_key
     );
     if (return_c1) return {seeds, c0, c1, x_scales};
     return {seeds, c0, x_scales};

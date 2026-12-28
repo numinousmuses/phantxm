@@ -37,9 +37,9 @@ Every time the GPU finishes a layer's matrix math, the trusted runtime decrypts 
 
 - `phantxm/compiler/` splits unmodified Hugging Face safetensors checkpoints into client and server bundles while quantizing linear projections and fusing sibling ops (`Q/K/V`, `qkv/z/b/a`, `Gate/Up`).
 - `phantxm/cuda/` holds the custom CUDA kernels (`kernels_cheetah.cu`, `kernels_2limb.cu`, `kernels.cu`), the Cheetah v4 zero-rotation `Packed60` engine, GPU-fused 1-limb downlink modulus switching, and multi-GPU P2P sharding (`multi_gpu.py`).
-- `phantxm/crypto/` and `rust_crypto/` (`phantxm_native`) implement RLWE parameter presets, Rayon/Shoup-NTT multithreaded client crypto, ChaCha20 seeded encryption, and binary wire serialization.
+- `phantxm/crypto/` and `rust_crypto/` (`phantxm_native`) implement RLWE parameter presets, Rayon/Shoup-NTT multithreaded client crypto, ChaCha20 key and error sampling (`sampling.py`), ChaCha20 seeded encryption, and binary wire serialization.
 - `phantxm/runtime/` holds the blind GPU server (`server.py`), the trusted client (`client.py`), binary WebSocket and Keep-Alive HTTP transports (`transport.py`), MoE routing privacy modes (`oblivious`, `decoy`, `routed`), and local speculative decoding (`speculative.py`, `fast_draft.py`).
-- `tests/` covers crypto correctness, MoE parity across privacy modes, 1-limb modulus switching, and end-to-end encrypted generation.
+- `tests/` covers crypto correctness, key and error sampling, MoE parity across privacy modes, 1-limb modulus switching, and end-to-end encrypted generation.
 
 ## Encrypted matrix multiplication and crypto specs
 
@@ -58,6 +58,18 @@ Both 60-bit presets operate over $R_Q = \mathbb{Z}_Q[X]/(X^{4096} + 1)$ with two
 **SIMD BSGS (bandwidth-optimized WAN mode).** Over wider networks, SIMD BSGS packs up to 4,096 numbers into a single ciphertext and shrinks traffic in both directions. On the way up, the client sends a 32-byte ChaCha20 seed instead of half the ciphertext so the GPU regenerates $c_1$, cutting uploads roughly 2x. On the way back down, the GPU picks centered $\delta_i \in (-q_1/2, q_1/2]$ so $c_{i,\text{coeff}}^{(1)} + t\delta_i \equiv 0 \pmod{q_1}$ and sends the 1-limb quotient $c'_i = (c_{i,\text{coeff}}^{(0)} + t\delta_i)\cdot q_1^{-1} \bmod q_0$ bit-packed into 30-bit integers, shrinking downlink responses 2.13x from 64 KB to 30 KB with zero slot error (512/512 exact slot matches, $6\sigma_{\text{ms}} = 3.78 \times 10^7 \ll q_0/2 = 5.37 \times 10^8$).
 
 **Sibling projection fusion and `OP_BATCH_RPC`.** Dense layers fuse `(q, k, v)`, `(qkv, z, b, a)`, and `(gate, up)` into 4 RPCs per layer. On MoE models with parallel shared and routed experts (`Qwen3.6-35B-A3B` and `Flint 37B`), `OP_BATCH_RPC` wraps both branches in one binary WebSocket frame per stage, reducing round trips from 245 to 165 on Qwen3.6-35B and from 296 to 198 on Flint 37B.
+
+### Key, error and seed sampling
+
+Every secret value comes from ChaCha20 (20 rounds) keyed by 32 bytes read from the operating system with `os.urandom`. `phantxm/crypto/sampling.py` specifies the streams and is the NumPy reference. `rust_crypto` and the three CUDA kernel files produce the same bits.
+
+- **Secret key.** Key generation reads a 256-bit seed from the OS and expands it into a uniform ternary polynomial. It skips a keystream word equal to `0xFFFFFFFF` and maps every other word to `word % 3 - 1`, so the three values are exactly equally likely.
+- **Errors.** Each encrypt call reads a fresh 256-bit noise key from the OS. The error polynomial of ciphertext `i` is the keystream of that key at stream index `i`, turned into a centered binomial with $\eta = 20$ ($\sigma = \sqrt{10} \approx 3.16$, range $[-20, 20]$). Galois key generation draws its errors the same way under its own domain tag. On the GPU each of the 512 threads of an encrypt block computes one ChaCha20 block and takes its eight coefficients from it.
+- **Public seeds.** The 32-byte seed a ciphertext sends in place of $c_1$ comes from a separate OS read: raw OS bytes on the BSGS paths, or a ChaCha20 stream under a second key on the Cheetah and fused CPU paths. The noise key stays on the client, and nothing the server receives is derived from it.
+
+`tests/test_secure_sampling.py` checks this against a scalar ChaCha20 written for the test and validated on the RFC 8439 vector. It changes one OS read at a time and asserts that no read feeds both a public seed and an error, that the recovered error of every ciphertext equals the reference stream of the 32-byte noise key, and that a single-bit flip at each of five positions above bit 63 of the 256-bit key generation seed changes the key. The CUDA cases need a GPU: `modal run phantxm/modal_app.py --action test_gpu`.
+
+Not covered: the samplers are not constant-time, key material is not zeroized after use, and decoy expert selection in `decoy` mode uses Python's `random` module. The alternative-scheme benchmarks in `phantxm/ckks_1srv/` and `phantxm/fss_2pc/` still use fixed seeds and `torch.randint`, so treat them as timing harnesses only. An explicit `rng` passed to `BGVContext.keygen`, `encrypt` or `keygen_galois` replaces the OS reads to make tests reproducible, and a key made that way is only as unpredictable as that generator.
 
 ## Encrypted mixture-of-experts inference
 

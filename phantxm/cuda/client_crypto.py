@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from typing import Tuple
 
 import numpy as np
 import torch
 
 from phantxm.crypto.bgv import BGVContext, SecretKey
+from phantxm.crypto.sampling import fresh_key, os_random_bytes
 from .engine import _shoup, get_cuda_ext
 
 
@@ -88,21 +88,22 @@ class CUDAClientCrypto:
             self._pin_c0_out: dict[int, torch.Tensor] = {}
             self._pin_c0_in: dict[int, torch.Tensor] = {}
             self._pin_c1_in: dict[int, torch.Tensor] = {}
-            # Pre-generated CSPRNG GPU seed pool (eliminates per-RPC torch.randint & os.urandom!)
+            # Pool of public per-ciphertext seeds, filled from the OS CSPRNG (2 MB per refill) so
+            # an RPC does not pay for a host-to-GPU copy. These seeds go to the server. The error
+            # stream is keyed separately, by a fresh OS-random key per encrypt call.
             self._seed_pool_size = 65536
-            self._seed_pool = torch.randint(
-                0, 256, (self._seed_pool_size, 32), dtype=torch.uint8, device=self.device
-            )
+            self._seed_pool = self._os_seeds_gpu(self._seed_pool_size)
             self._seed_pos = 0
-            self._noise_counter = int.from_bytes(os.urandom(8), "little") & ((1 << 62) - 1)
+
+    def _os_seeds_gpu(self, count: int) -> torch.Tensor:
+        raw = bytearray(os_random_bytes(count * 32))
+        return torch.frombuffer(raw, dtype=torch.uint8).view(count, 32).to(self.device)
 
     def _next_seeds_gpu(self, B: int) -> torch.Tensor:
         if B >= self._seed_pool_size:
-            return torch.randint(0, 256, (B, 32), dtype=torch.uint8, device=self.device)
+            return self._os_seeds_gpu(B)
         if self._seed_pos + B > self._seed_pool_size:
-            self._seed_pool = torch.randint(
-                0, 256, (self._seed_pool_size, 32), dtype=torch.uint8, device=self.device
-            )
+            self._seed_pool = self._os_seeds_gpu(self._seed_pool_size)
             self._seed_pos = 0
         out = self._seed_pool[self._seed_pos : self._seed_pos + B]
         self._seed_pos += B
@@ -140,14 +141,13 @@ class CUDAClientCrypto:
 
             B = n_tokens * n_in_ct
             seeds_gpu = self._next_seeds_gpu(B)
-            self._noise_counter = (self._noise_counter + 0x9E3779B97F4A7C15) & ((1 << 63) - 1)
-            noise_seed = self._noise_counter
+            noise_key = fresh_key()
 
             c0_gpu, _ = self.ext.bgv_encrypt_batch(
                 self.s_ntt_q, slots_gpu, seeds_gpu, self.ntt_to_slot,
                 self.psi_inv_br_t, self.psi_inv_br_t_shoup,
                 self.n_inv_t, self.n_inv_t_shoup,
-                self.psi_br_qp, self.psi_br_shoup_qp, noise_seed,
+                self.psi_br_qp, self.psi_br_shoup_qp, noise_key,
             )
             return seeds_gpu, c0_gpu, x_scales
 

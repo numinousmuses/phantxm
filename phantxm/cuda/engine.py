@@ -27,10 +27,10 @@ def get_cuda_ext(num_q: int = 3):
     if num_q not in _CUDA_MODS:
         if num_q == 2:
             src = Path(__file__).parent / "kernels_2limb.cu"
-            name = "phantxm_cuda_kernels_2limb_v12"
+            name = "phantxm_cuda_kernels_2limb_v13"
         else:
             src = Path(__file__).parent / "kernels.cu"
-            name = "phantxm_cuda_kernels_v6"
+            name = "phantxm_cuda_kernels_v7"
         _CUDA_MODS[num_q] = load_cuda_ext(
             name=name,
             sources=[str(src)],
