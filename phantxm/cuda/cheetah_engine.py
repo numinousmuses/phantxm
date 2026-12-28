@@ -20,6 +20,7 @@ from torch.utils.cpp_extension import load as load_cuda_ext
 
 from phantxm.compiler.splitter import LinearOpSpec
 from phantxm.crypto.bgv import BGVContext, SecretKey
+from phantxm.crypto.sampling import fresh_key
 from .engine import _shoup
 
 
@@ -31,7 +32,7 @@ def get_cheetah_ext():
     if _CHEETAH_MOD is None:
         src = Path(__file__).parent / "kernels_cheetah.cu"
         _CHEETAH_MOD = load_cuda_ext(
-            name="phantxm_cuda_cheetah_v4",
+            name="phantxm_cuda_cheetah_v5",
             sources=[str(src)],
             extra_cuda_cflags=["-O3", "--use_fast_math", "-lineinfo"],
             verbose=False,
@@ -87,7 +88,6 @@ class CheetahClientCrypto:
         self.p = ctx.params
         self.device = torch.device(device)
         self.ext = get_cheetah_ext()
-        self._rng_counter = int(np.random.default_rng().integers(1, (1 << 62) - 1))
 
         with torch.cuda.device(self.device):
             self.s_ntt_q = torch.tensor(
@@ -116,11 +116,14 @@ class CheetahClientCrypto:
     def encrypt_gpu(
         self, x_2d_gpu: torch.Tensor, act_bits: int, w_w: int, return_c1: bool = True
     ) -> Tuple[torch.Tensor, ...]:
-        self._rng_counter = (self._rng_counter + 0x9E3779B97F4A7C15) & ((1 << 62) - 1)
+        # Two separate 32-byte OS reads per call. seed_key derives the public per-ciphertext
+        # seeds that go to the server. noise_key keys the ChaCha20 error stream and stays here.
+        seed_key = fresh_key()
+        noise_key = fresh_key()
         return tuple(
             self.ext.client_encrypt(
                 x_2d_gpu, act_bits, w_w, self.s_ntt_q, self.psi_br_q, self.psi_br_shoup_q,
-                self._rng_counter, return_c1,
+                seed_key, noise_key, return_c1,
             )
         )
 

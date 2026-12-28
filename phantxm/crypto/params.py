@@ -12,7 +12,8 @@ class BGVParams:
     """RNS-BGV parameters tuned for depth-1 SIMD PTxCT matrix multiplication.
 
     Security:
-      N = 4096, ternary secret s in {-1, 0, 1}^N, discrete Gaussian error sigma = 3.2.
+      N = 4096, uniform ternary secret s in {-1, 0, 1}^N, centered binomial error with
+      eta = 20 (sigma = sqrt(10) = 3.162), both sampled from ChaCha20 (see sampling.py).
       log2(Q * P) = 105.99 <= 109 (Albrecht et al. HE Standard 128-bit PQ threshold).
     """
 
@@ -23,7 +24,7 @@ class BGVParams:
     q_psis: Tuple[int, ...] = (54277638, 41178354, 46422139)
     p_prime: int = 268369921
     psi_p: int = 262383721
-    sigma: float = 3.2
+    sigma: float = 3.1622776601683795  # sqrt(eta / 2) for the eta = 20 centered binomial
     baby_steps: int = 64
     giant_steps: int = 32  # baby_steps * giant_steps == N // 2 == 2048
 

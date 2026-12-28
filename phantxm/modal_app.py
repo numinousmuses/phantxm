@@ -72,6 +72,11 @@ image = (
     .run_commands(
         "pip install --no-deps -e /root/phantxm_src",
     )
+    .add_local_dir(
+        str(_REPO_ROOT / "tests"),
+        remote_path="/root/phantxm_src/tests",
+        ignore=["**/__pycache__", "**/*.pyc"],
+    )
 )
 
 
@@ -1137,6 +1142,37 @@ def ws_qwen4b():
     )
 
 
+@app.function(
+    image=image,
+    gpu="H100",
+    cpu=8.0,
+    timeout=1800,
+    volumes={"/vol": vol},
+)
+def run_tests_1xh100(target: str = "tests/test_secure_sampling.py") -> dict:
+    """Run pytest on an H100 so the CUDA tests, which skip on a machine without a GPU, execute."""
+    import subprocess
+    import sys
+
+    _setup_cuda_env()
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", *target.split()],
+        cwd="/root/phantxm_src",
+        capture_output=True,
+        text=True,
+    )
+    print(proc.stdout[-30000:])
+    if proc.stderr.strip():
+        print(proc.stderr[-5000:])
+    lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    return {
+        "exit_code": proc.returncode,
+        "summary": lines[-1] if lines else "",
+        "wall_s": round(time.perf_counter() - t0, 1),
+    }
+
+
 @app.local_entrypoint()
 def main(
     action: str = "bench_2limb",
@@ -1156,6 +1192,7 @@ def main(
     parallel_mode: str = "tp",
     force: bool = False,
     configs_json: str = "",
+    test_target: str = "tests/test_secure_sampling.py",
 ):
     if action == "build_cpu":
         res = build_bundle_cpu.remote(model_id=model_id, force=force)
@@ -1173,6 +1210,8 @@ def main(
         res = bench_path_a_2xh100.remote(run_ppl=not force)
     elif action == "bench_path_b":
         res = bench_path_b_1xh100.remote()
+    elif action == "test_gpu":
+        res = run_tests_1xh100.remote(target=test_target)
     elif action == "suite_1x":
         res = bench_suite_1xh100.remote(configs_json=configs_json)
     elif action == "suite_2x":

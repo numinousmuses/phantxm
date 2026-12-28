@@ -2,6 +2,8 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 namespace {
 
@@ -1032,11 +1034,50 @@ __global__ void expand_seeds_chacha20_q_kernel(
 // Kernel 8: GPU-Accelerated Client RNS-BGV Encrypt & Decrypt (Shoup NTT, ~0.02 ms/ct!)
 // Uses identical primes, CBD noise (eta=20), and RFC-8439 ChaCha20 as CPU Rust!
 // ============================================================================
-__device__ __forceinline__ uint32_t splitmix32(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return (uint32_t)(x ^ (x >> 31));
+// ----------------------------------------------------------------------------
+// Secret sampling (spec and NumPy reference: phantxm/crypto/sampling.py).
+// Errors and public seeds are ChaCha20 keystream under 32-byte keys the client
+// reads from the OS. State word 12 is the block counter, word 13 is zero,
+// word 14 is the stream index (the ciphertext) and word 15 is the domain tag.
+// The noise key is a separate OS draw from anything the server is sent.
+// ----------------------------------------------------------------------------
+struct ChaChaKey { uint32_t w[8]; };
+constexpr uint32_t DOMAIN_ENCRYPT_ERROR = 0x50485802u;
+constexpr uint32_t DOMAIN_PUBLIC_SEED = 0x50485804u;
+
+__device__ void chacha20_block_words_dev(
+    const uint32_t key[8], uint32_t counter, uint32_t index, uint32_t domain, uint32_t out[16]
+) {
+    uint32_t init[16] = {
+        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        counter, 0u, index, domain
+    };
+    uint32_t s[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) s[i] = init[i];
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        chacha_qr(s[0], s[4], s[8], s[12]);  chacha_qr(s[1], s[5], s[9], s[13]);
+        chacha_qr(s[2], s[6], s[10], s[14]); chacha_qr(s[3], s[7], s[11], s[15]);
+        chacha_qr(s[0], s[5], s[10], s[15]); chacha_qr(s[1], s[6], s[11], s[12]);
+        chacha_qr(s[2], s[7], s[8], s[13]);  chacha_qr(s[3], s[4], s[9], s[14]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) out[i] = s[i] + init[i];
+}
+
+// Centered binomial error, eta = 20: popcount of 20 bits minus popcount of 20 bits.
+__device__ __forceinline__ int32_t cbd20(uint32_t a, uint32_t b) {
+    return __popc(a & 0xFFFFFu) - __popc(b & 0xFFFFFu);
+}
+
+ChaChaKey chacha_key_from_bytes(const pybind11::bytes& py_key, const char* what) {
+    const std::string raw = static_cast<std::string>(py_key);
+    TORCH_CHECK(raw.size() == 32, what, " must be exactly 32 bytes from the OS CSPRNG, got ", raw.size());
+    ChaChaKey key;
+    std::memcpy(key.w, raw.data(), 32);  // little-endian words, as on every CUDA host
+    return key;
 }
 
 __global__ void bgv_encrypt_batch_kernel(
@@ -1051,7 +1092,7 @@ __global__ void bgv_encrypt_batch_kernel(
     uint32_t n_inv_t_shoup,
     const uint32_t* __restrict__ psi_br_qp,
     const uint32_t* __restrict__ psi_br_shoup_qp,
-    uint64_t noise_seed
+    ChaChaKey noise_key
 ) {
     __shared__ uint32_t smem[N];
     __shared__ int32_t smem_m[N];
@@ -1073,15 +1114,16 @@ __global__ void bgv_encrypt_batch_kernel(
 
     ntt_inverse_smem_shoup(smem, psi_inv_br_t, psi_inv_br_t_shoup, n_inv_t, n_inv_t_shoup, T_PRIME);
 
+    // This thread owns block tid of the DOMAIN_ENCRYPT_ERROR stream of noise_key at index b,
+    // which covers its eight coefficients tid + 512 * iter.
+    uint32_t noise_words[16];
+    chacha20_block_words_dev(noise_key.w, (uint32_t)tid, (uint32_t)b, DOMAIN_ENCRYPT_ERROR, noise_words);
     #pragma unroll
     for (int iter = 0; iter < 8; ++iter) {
         int i = tid + iter * 512;
         int32_t v = (int32_t)smem[i];
         smem_m[i] = (v > half_t) ? (v - (int32_t)T_PRIME) : v;
-        uint64_t tag = noise_seed ^ (((uint64_t)b << 16) | (uint64_t)i);
-        uint32_t r1 = splitmix32(tag) & ((1u << 20) - 1u);
-        uint32_t r2 = splitmix32(tag ^ 0xA5A5A5A5A5A5A5A5ULL) & ((1u << 20) - 1u);
-        smem_e[i] = __popc(r1) - __popc(r2);
+        smem_e[i] = cbd20(noise_words[2 * iter], noise_words[2 * iter + 1]);
     }
     __syncthreads();
 
@@ -1690,8 +1732,9 @@ std::vector<torch::Tensor> bgv_encrypt_batch_cuda(
     int64_t n_inv_t_shoup,
     torch::Tensor psi_br_qp,
     torch::Tensor psi_br_shoup_qp,
-    int64_t noise_seed
+    pybind11::bytes noise_key_bytes
 ) {
+    const ChaChaKey noise_key = chacha_key_from_bytes(noise_key_bytes, "noise key");
     const int B_ct = slots.size(0);
     auto c1 = expand_seeds_chacha20_q_cuda(seeds);
     auto c0 = torch::empty({B_ct, NUM_Q, N}, torch::dtype(torch::kInt32).device(slots.device()));
@@ -1707,7 +1750,7 @@ std::vector<torch::Tensor> bgv_encrypt_batch_cuda(
         static_cast<uint32_t>(n_inv_t_shoup),
         reinterpret_cast<const uint32_t*>(psi_br_qp.data_ptr<int32_t>()),
         reinterpret_cast<const uint32_t*>(psi_br_shoup_qp.data_ptr<int32_t>()),
-        static_cast<uint64_t>(noise_seed)
+        noise_key
     );
     return {c0, c1};
 }

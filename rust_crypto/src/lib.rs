@@ -2,9 +2,10 @@ use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyReadwriteArray1, PyUntypedArrayMethods,
 };
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use rand::Rng;
+use rand::RngCore;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
@@ -446,7 +447,7 @@ impl SlotMaps {
         s_slice: &[u64],
         slot_getter: impl Fn(usize) -> i64,
         seed: &[u8],
-        noise_seed: u64,
+        noise_key: &[u8; KEY_BYTES],
         b_idx: usize,
         c0_bytes_out: &mut [u8],
     ) {
@@ -459,16 +460,14 @@ impl SlotMaps {
 
         let half_t = (t_prime >> 1) as i64;
         let t_i64 = t_prime as i64;
-        let mut rng = ChaCha20Rng::seed_from_u64(
-            noise_seed ^ ((b_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-        );
+        let mut e = [0i32; N];
+        sample_cbd_poly(noise_key, b_idx as u32, DOMAIN_ENCRYPT_ERROR, &mut e);
 
         let mut m_plus_te = [0i64; N];
         for i in 0..N {
             let v = poly_t[i] as i64;
             let mc = if v > half_t { v - t_i64 } else { v };
-            let ec = sample_cbd_error(&mut rng) as i64;
-            m_plus_te[i] = mc + t_i64 * ec;
+            m_plus_te[i] = mc + t_i64 * e[i] as i64;
         }
 
         let key = seed_to_key(seed);
@@ -545,11 +544,80 @@ fn signed_mod_u32(val: i64, p: u32) -> u32 {
     }
 }
 
-#[inline(always)]
-fn sample_cbd_error(rng: &mut ChaCha20Rng) -> i32 {
-    let a: u32 = rng.gen::<u32>() & ((1 << 20) - 1);
-    let b: u32 = rng.gen::<u32>() & ((1 << 20) - 1);
-    (a.count_ones() as i32) - (b.count_ones() as i32)
+// ---------------------------------------------------------------------------
+// Secret sampling. Every stream below is ChaCha20 (20 rounds) keyed by 32 bytes
+// the Python caller reads from the OS. The layout is specified in
+// phantxm/crypto/sampling.py, which is the reference these functions must match
+// bit for bit: state word 12 is the block counter, word 13 is zero, word 14 is
+// the stream index and word 15 is the domain tag. `ChaCha20Rng` uses exactly
+// that layout with `set_stream((domain << 32) | index)`.
+// ---------------------------------------------------------------------------
+const KEY_BYTES: usize = 32;
+const DOMAIN_SECRET_KEY: u32 = 0x5048_5801;
+const DOMAIN_ENCRYPT_ERROR: u32 = 0x5048_5802;
+const DOMAIN_GALOIS_ERROR: u32 = 0x5048_5803;
+const DOMAIN_PUBLIC_SEED: u32 = 0x5048_5804;
+const CBD_MASK: u32 = (1 << 20) - 1;
+
+fn key_from_bytes(bytes: &[u8], what: &str) -> PyResult<[u8; KEY_BYTES]> {
+    <[u8; KEY_BYTES]>::try_from(bytes).map_err(|_| {
+        PyValueError::new_err(format!(
+            "{what} must be exactly {KEY_BYTES} bytes from the OS CSPRNG, got {}",
+            bytes.len()
+        ))
+    })
+}
+
+#[inline]
+fn chacha_stream(key: &[u8; KEY_BYTES], index: u32, domain: u32) -> ChaCha20Rng {
+    let mut rng = ChaCha20Rng::from_seed(*key);
+    rng.set_stream(((domain as u64) << 32) | index as u64);
+    rng
+}
+
+/// Uniform ternary secret in {-1, 0, 1}^N. A word equal to u32::MAX is skipped so the
+/// remaining 2^32 - 1 values split evenly across the three outputs.
+fn sample_ternary_secret(key: &[u8; KEY_BYTES]) -> Vec<i64> {
+    let mut rng = chacha_stream(key, 0, DOMAIN_SECRET_KEY);
+    let mut s = vec![0i64; N];
+    let mut i = 0usize;
+    while i < N {
+        let w = rng.next_u32();
+        if w == u32::MAX {
+            continue;
+        }
+        s[i] = (w % 3) as i64 - 1;
+        i += 1;
+    }
+    s
+}
+
+/// One centered binomial (eta = 20) error polynomial. Block `c` of the stream yields the
+/// eight coefficients `c + 512 * j`, the same stride a CUDA thread uses.
+#[inline]
+fn sample_cbd_poly(key: &[u8; KEY_BYTES], index: u32, domain: u32, out: &mut [i32; N]) {
+    let mut rng = chacha_stream(key, index, domain);
+    // 512 blocks of 64 bytes in one call. `fill_bytes` writes the keystream words in order,
+    // little-endian, so this is the same stream `next_u32` would give.
+    let mut stream = [0u8; N * 8];
+    rng.fill_bytes(&mut stream);
+    for (c, block) in stream.chunks_exact(64).enumerate() {
+        for j in 0..8 {
+            let a = u32::from_le_bytes(block[8 * j..8 * j + 4].try_into().unwrap());
+            let b = u32::from_le_bytes(block[8 * j + 4..8 * j + 8].try_into().unwrap());
+            out[c + (N / 8) * j] =
+                (a & CBD_MASK).count_ones() as i32 - (b & CBD_MASK).count_ones() as i32;
+        }
+    }
+}
+
+/// The 32-byte public seed of ciphertext `index`: the first eight words of block 0.
+#[inline]
+fn derive_public_seed(seed_key: &[u8; KEY_BYTES], index: u32, out: &mut [u8]) {
+    let mut rng = chacha_stream(seed_key, index, DOMAIN_PUBLIC_SEED);
+    for chunk in out[..32].chunks_exact_mut(4) {
+        chunk.copy_from_slice(&rng.next_u32().to_le_bytes());
+    }
 }
 
 #[pyclass]
@@ -567,19 +635,17 @@ impl FastBGV {
         }
     }
 
-    /// Fast multi-core secret key generation -> (s_coeff i64[N], s_ntt_qp u64[num_qp, N])
+    /// Fast multi-core secret key generation -> (s_coeff i64[N], s_ntt_qp u64[num_qp, N]).
+    /// `seed` is the full 32-byte ChaCha20 key; shorter seeds are rejected.
     fn keygen_secret<'py>(
         &self,
         py: Python<'py>,
-        seed: u64,
-    ) -> (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray2<u64>>) {
+        seed: &[u8],
+    ) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray2<u64>>)> {
+        let seed = key_from_bytes(seed, "keygen seed")?;
         let num_qp = self.maps.num_qp;
         let (s_coeff, s_ntt_flat) = py.allow_threads(|| {
-            let mut rng = ChaCha20Rng::seed_from_u64(seed);
-            let mut s = vec![0i64; N];
-            for i in 0..N {
-                s[i] = (rng.gen_range(0..3i32) - 1) as i64;
-            }
+            let s = sample_ternary_secret(&seed);
             let limbs: Vec<Vec<u64>> = (0..num_qp)
                 .into_par_iter()
                 .map(|l| {
@@ -602,7 +668,7 @@ impl FastBGV {
         let a_ntt = numpy::ndarray::Array2::from_shape_vec((num_qp, N), s_ntt_flat)
             .unwrap()
             .into_pyarray(py);
-        (a_s, a_ntt)
+        Ok((a_s, a_ntt))
     }
 
     /// Parallel Shoup-NTT + ChaCha20 batch encrypt: slots (B, N) int64 -> (c0, c1) (B, num_q, N) u32
@@ -612,8 +678,9 @@ impl FastBGV {
         s_ntt_qp: PyReadonlyArray2<u64>,
         slots: PyReadonlyArray2<i64>,
         seeds: PyReadonlyArray2<u8>,
-        noise_seed: u64,
-    ) -> (Bound<'py, PyArray3<u32>>, Bound<'py, PyArray3<u32>>) {
+        noise_key: &[u8],
+    ) -> PyResult<(Bound<'py, PyArray3<u32>>, Bound<'py, PyArray3<u32>>)> {
+        let noise_key = key_from_bytes(noise_key, "noise key")?;
         let s_slice = s_ntt_qp.as_slice().unwrap();
         let slots_slice = slots.as_slice().unwrap();
         let seeds_slice = seeds.as_slice().unwrap();
@@ -643,16 +710,14 @@ impl FastBGV {
 
                     let half_t = (t_prime >> 1) as i64;
                     let t_i64 = t_prime as i64;
-                    let mut rng = ChaCha20Rng::seed_from_u64(
-                        noise_seed ^ ((b_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                    );
+                    let mut e = [0i32; N];
+                    sample_cbd_poly(&noise_key, b_idx as u32, DOMAIN_ENCRYPT_ERROR, &mut e);
 
                     let mut m_plus_te = [0i64; N];
                     for i in 0..N {
                         let v = poly_t[i] as i64;
                         let mc = if v > half_t { v - t_i64 } else { v };
-                        let ec = sample_cbd_error(&mut rng) as i64;
-                        m_plus_te[i] = mc + t_i64 * ec;
+                        m_plus_te[i] = mc + t_i64 * e[i] as i64;
                     }
 
                     let key = seed_to_key(seed);
@@ -668,8 +733,16 @@ impl FastBGV {
                         c1_out[l * N..(l + 1) * N].copy_from_slice(&c1_limb);
 
                         for i in 0..N {
+                            // |m + t*e| exceeds q_l on the 3-limb preset (t*e reaches 2^30
+                            // against 26-bit primes), so this needs a full reduction there.
                             let v = m_plus_te[i];
-                            me_ntt[i] = if v < 0 { (v + ql_i64) as u32 } else { v as u32 };
+                            me_ntt[i] = if (0..ql_i64).contains(&v) {
+                                v as u32
+                            } else if (-ql_i64..0).contains(&v) {
+                                (v + ql_i64) as u32
+                            } else {
+                                signed_mod_u32(v, ql)
+                            };
                         }
                         self.maps.ntt_qp[l].forward_inplace(&mut me_ntt);
 
@@ -686,10 +759,13 @@ impl FastBGV {
 
         let arr0 = numpy::ndarray::Array3::from_shape_vec((batch, num_q, N), c0_all).unwrap();
         let arr1 = numpy::ndarray::Array3::from_shape_vec((batch, num_q, N), c1_all).unwrap();
-        (arr0.into_pyarray(py), arr1.into_pyarray(py))
+        Ok((arr0.into_pyarray(py), arr1.into_pyarray(py)))
     }
 
-    /// Fused zero-copy quantize + slot-pack + 1-NTT encrypt + wire serialize -> (PyBytes, x_scales_f32)
+    /// Fused zero-copy quantize + slot-pack + 1-NTT encrypt + wire serialize -> (PyBytes, x_scales_f32).
+    /// `seed_key` derives the public per-ciphertext seeds written to the wire. `noise_key`
+    /// keys the error stream and must be an independent OS draw that is never sent anywhere.
+    #[allow(clippy::too_many_arguments)]
     fn quantize_encrypt_wire_seeded<'py>(
         &self,
         py: Python<'py>,
@@ -697,8 +773,11 @@ impl FastBGV {
         x_2d: PyReadonlyArray2<f32>,
         act_bits: usize,
         half_mode: usize,
-        seed: u64,
-    ) -> (Bound<'py, PyBytes>, Bound<'py, PyArray1<f32>>) {
+        seed_key: &[u8],
+        noise_key: &[u8],
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyArray1<f32>>)> {
+        let seed_key = key_from_bytes(seed_key, "public seed key")?;
+        let noise_key = key_from_bytes(noise_key, "noise key")?;
         let s_slice = s_ntt_qp.as_slice().unwrap();
         let x_slice = x_2d.as_slice().unwrap();
         let n_tokens = x_2d.shape()[0];
@@ -743,8 +822,9 @@ impl FastBGV {
             let mut buf = vec![0u8; total_wire_bytes];
             buf[0..4].copy_from_slice(&(batch as u32).to_le_bytes());
 
-            let mut seed_rng = ChaCha20Rng::seed_from_u64(seed ^ 0x517C_C1B7_2722_0A95);
-            seed_rng.fill(&mut buf[4..4 + seeds_len]);
+            for (b_idx, sd) in buf[4..4 + seeds_len].chunks_exact_mut(32).enumerate() {
+                derive_public_seed(&seed_key, b_idx as u32, sd);
+            }
 
             let (hdr_and_seeds, c0_region) = buf.split_at_mut(4 + seeds_len);
             let seeds_bytes = &hdr_and_seeds[4..];
@@ -772,7 +852,7 @@ impl FastBGV {
                             }
                         },
                         sd,
-                        seed,
+                        &noise_key,
                         b_idx,
                         c0_dst,
                     );
@@ -783,7 +863,7 @@ impl FastBGV {
 
         let py_bytes = PyBytes::new(py, &wire_buf);
         let py_scales = numpy::ndarray::Array1::from_vec(x_scales).into_pyarray(py);
-        (py_bytes, py_scales)
+        Ok((py_bytes, py_scales))
     }
 
     /// Parallel Shoup-NTT 2-limb -> 1-limb BGV modulus switching + 30-bit bit-packing -> PyBytes
@@ -1064,8 +1144,9 @@ impl FastBGV {
         s_ntt_qp: PyReadonlyArray2<u64>,
         perms: PyReadonlyArray2<i64>,
         seeds: PyReadonlyArray3<u8>,
-        noise_seed: u64,
-    ) -> Bound<'py, PyArray3<u32>> {
+        noise_key: &[u8],
+    ) -> PyResult<Bound<'py, PyArray3<u32>>> {
+        let noise_key = key_from_bytes(noise_key, "noise key")?;
         let s_slice = s_ntt_qp.as_slice().unwrap();
         let perms_slice = perms.as_slice().unwrap();
         let seeds_slice = seeds.as_slice().unwrap();
@@ -1080,9 +1161,6 @@ impl FastBGV {
                 .enumerate()
                 .for_each(|(k_idx, b_out)| {
                     let perm = &perms_slice[k_idx * N..(k_idx + 1) * N];
-                    let mut rng = ChaCha20Rng::seed_from_u64(
-                        noise_seed ^ ((k_idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
-                    );
 
                     let mut e_ntt = [0u32; N];
                     let mut e_j = [0i32; N];
@@ -1092,9 +1170,12 @@ impl FastBGV {
                             &seeds_slice[sd_off..sd_off + 32],
                             &self.maps.all_primes,
                         );
-                        for i in 0..N {
-                            e_j[i] = sample_cbd_error(&mut rng);
-                        }
+                        sample_cbd_poly(
+                            &noise_key,
+                            (k_idx * num_q + j) as u32,
+                            DOMAIN_GALOIS_ERROR,
+                            &mut e_j,
+                        );
 
                         for l in 0..num_qp {
                             let mod_l = self.maps.all_primes[l];
@@ -1133,9 +1214,9 @@ impl FastBGV {
                 });
         });
 
-        numpy::ndarray::Array3::from_shape_vec((num_keys, total_l, N), flat)
+        Ok(numpy::ndarray::Array3::from_shape_vec((num_keys, total_l, N), flat)
             .unwrap()
-            .into_pyarray(py)
+            .into_pyarray(py))
     }
 
     /// Parallel ChaCha20 seed expansion: seeds (K, 32) -> (K, num_primes, N) uint32

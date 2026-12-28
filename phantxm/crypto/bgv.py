@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import math
-import os
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -17,6 +15,15 @@ from .ntt import (
     galois_element_for_step,
 )
 from .params import BGVParams, DEFAULT_PARAMS, PARAMS_2LIMB
+from .sampling import (
+    DOMAIN_ENCRYPT_ERROR,
+    DOMAIN_GALOIS_ERROR,
+    chacha20_blocks,
+    fresh_key,
+    os_random_bytes,
+    sample_cbd,
+    sample_ternary,
+)
 
 try:
     import phantxm_native as _native
@@ -26,39 +33,13 @@ except ImportError:
 
 def _chacha20_expand_python(seed: bytes, primes: Tuple[int, ...], N: int) -> np.ndarray:
     """Exact RFC-8439 ChaCha20 uniform expansion in pure NumPy (matches Rust & CUDA bit-for-bit)."""
-    key = np.frombuffer(seed, dtype=np.uint32)
     num_limbs = len(primes)
     blocks_per_limb = N // 8
     total_blocks = num_limbs * blocks_per_limb
-    ctr = np.arange(total_blocks, dtype=np.uint32)
-
-    s = np.zeros((16, total_blocks), dtype=np.uint32)
-    s[0] = np.uint32(0x61707865)
-    s[1] = np.uint32(0x3320646E)
-    s[2] = np.uint32(0x79622D32)
-    s[3] = np.uint32(0x6B206574)
-    for i in range(8):
-        s[4 + i] = key[i]
-    s[12] = ctr
-    init = s.copy()
-
-    def _rotl(x: np.ndarray, n: int) -> np.ndarray:
-        return (x << np.uint32(n)) | (x >> np.uint32(32 - n))
-
-    def _qr(a: int, b: int, c: int, d: int) -> None:
-        s[a] = s[a] + s[b]; s[d] ^= s[a]; s[d] = _rotl(s[d], 16)
-        s[c] = s[c] + s[d]; s[b] ^= s[c]; s[b] = _rotl(s[b], 12)
-        s[a] = s[a] + s[b]; s[d] ^= s[a]; s[d] = _rotl(s[d], 8)
-        s[c] = s[c] + s[d]; s[b] ^= s[c]; s[b] = _rotl(s[b], 7)
-
-    with np.errstate(over="ignore"):
-        for _ in range(10):
-            _qr(0, 4, 8, 12); _qr(1, 5, 9, 13); _qr(2, 6, 10, 14); _qr(3, 7, 11, 15)
-            _qr(0, 5, 10, 15); _qr(1, 6, 11, 12); _qr(2, 7, 8, 13); _qr(3, 4, 9, 14)
-        s = s + init
+    s = chacha20_blocks(seed, np.arange(total_blocks, dtype=np.uint32))
 
     # Reinterpret 16 uint32 per block -> 8 uint64 per block (little-endian)
-    words = s.T.reshape(num_limbs, blocks_per_limb, 8, 2)
+    words = s.reshape(num_limbs, blocks_per_limb, 8, 2)
     v64 = words[..., 0].astype(np.uint64) | (words[..., 1].astype(np.uint64) << np.uint64(32))
     v64 = v64.reshape(num_limbs, N)
     out = np.empty((num_limbs, N), dtype=np.uint64)
@@ -70,18 +51,6 @@ def _chacha20_expand_python(seed: bytes, primes: Tuple[int, ...], N: int) -> np.
 def _expand_uniform_ntt(seed: bytes, primes: Tuple[int, ...], N: int) -> np.ndarray:
     """Deterministically expand a 32-byte seed into uniform polynomials in NTT domain (ChaCha20)."""
     return _chacha20_expand_python(seed, primes, N)
-
-
-def _sample_discrete_gaussian(rng: np.random.Generator, shape: Tuple[int, ...], sigma: float) -> np.ndarray:
-    """Sample rounded Gaussian noise clipped to [-6*sigma, 6*sigma] as int64."""
-    bound = int(round(6.0 * sigma))
-    e = np.rint(rng.normal(0.0, sigma, size=shape)).astype(np.int64)
-    return np.clip(e, -bound, bound)
-
-
-def _sample_ternary(rng: np.random.Generator, N: int) -> np.ndarray:
-    """Sample ternary secret polynomial in {-1, 0, 1}^N."""
-    return rng.integers(-1, 2, size=N, dtype=np.int64)
 
 
 def _signed_to_mod(arr: np.ndarray, p: int) -> np.ndarray:
@@ -184,14 +153,16 @@ class BGVContext:
         return self._perm_cache[step]
 
     def keygen(self, rng: Optional[np.random.Generator] = None) -> SecretKey:
-        if rng is None and self._fast is not None:
-            seed_u64 = int.from_bytes(os.urandom(8), "little")
-            s, s_ntt = self._fast.keygen_secret(seed_u64)
+        """Sample a ternary secret key from a ChaCha20 stream keyed by 32 OS-random bytes.
+
+        ``rng`` makes the key reproducible for tests and benchmarks. A NumPy generator
+        is not cryptographic, so leave it as None for any key that protects real data.
+        """
+        seed = fresh_key(rng)
+        if self._fast is not None:
+            s, s_ntt = self._fast.keygen_secret(seed)
             return SecretKey(s_coeff=s, s_ntt_qp=s_ntt)
-        if rng is None:
-            seed = int.from_bytes(os.urandom(16), "little")
-            rng = np.random.default_rng(seed)
-        s = _sample_ternary(rng, self.params.N)
+        s = sample_ternary(seed, self.params.N)
         s_ntt = np.empty((self.params.num_qp, self.params.N), dtype=np.uint64)
         for l, (plan, p) in enumerate(zip(self.ntt_qp, self.params.all_primes)):
             s_ntt[l] = plan.forward(_signed_to_mod(s, p))
@@ -203,21 +174,24 @@ class BGVContext:
         steps: Optional[Iterable[int]] = None,
         rng: Optional[np.random.Generator] = None,
     ) -> GaloisKeySet:
-        """Generate seeded RNS Galois keys for all BSGS steps + row swap (-1)."""
+        """Generate seeded RNS Galois keys for all BSGS steps + row swap (-1).
+
+        The public `a` seeds are OS-random bytes. The errors come from a ChaCha20
+        stream under a separate OS-random noise key that never leaves the client.
+        """
         p = self.params
         if steps is None:
             steps = tuple(p.galois_steps)
-        if rng is None:
-            seed = int.from_bytes(os.urandom(16), "little")
-            rng = np.random.default_rng(seed)
 
         steps_list = list(steps)
+        seeds_arr = np.frombuffer(
+            os_random_bytes(len(steps_list) * p.num_q * 32, rng), dtype=np.uint8
+        ).reshape(len(steps_list), p.num_q, 32)
+        noise_key = fresh_key(rng)
         if self._fast is not None:
             perms_arr = np.stack([self.get_perm(st) for st in steps_list], axis=0).astype(np.int64)
-            seeds_arr = rng.integers(0, 256, size=(len(steps_list), p.num_q, 32), dtype=np.uint8)
-            noise_seed = int(rng.integers(0, (1 << 63) - 1, dtype=np.int64))
             b_all = self._fast.keygen_galois_batch(
-                sk.s_ntt_qp, perms_arr, seeds_arr, noise_seed
+                sk.s_ntt_qp, perms_arr, seeds_arr, noise_key
             ).reshape(len(steps_list), p.num_q, p.num_qp, p.N)
             keys: Dict[int, GaloisKey] = {}
             for idx, step in enumerate(steps_list):
@@ -231,7 +205,7 @@ class BGVContext:
             return GaloisKeySet(keys=keys)
 
         keys = {}
-        for step in steps_list:
+        for idx, step in enumerate(steps_list):
             g = galois_element_for_step(p.N, step)
             perm = self.get_perm(step)
             s_rot_ntt = sk.s_ntt_qp[:, perm]  # (num_qp, N)
@@ -241,11 +215,11 @@ class BGVContext:
             a_ntt = np.empty((p.num_q, p.num_qp, p.N), dtype=np.uint64)
 
             for j in range(p.num_q):
-                sd = bytes(rng.integers(0, 256, size=32, dtype=np.uint8).tobytes())
+                sd = bytes(seeds_arr[idx, j].tobytes())
                 a_seeds.append(sd)
                 a_j = _expand_uniform_ntt(sd, p.all_primes, p.N)
                 a_ntt[j] = a_j
-                e_j = _sample_discrete_gaussian(rng, (p.N,), p.sigma)
+                e_j = sample_cbd(noise_key, idx * p.num_q + j, DOMAIN_GALOIS_ERROR)
 
                 for l, (plan, mod_l) in enumerate(zip(self.ntt_qp, p.all_primes)):
                     e_ntt = plan.forward(_signed_to_mod(e_j, mod_l))
@@ -286,17 +260,27 @@ class BGVContext:
         seeded: bool = True,
     ) -> Ciphertext:
         """Encrypt integer SIMD slots (N,) -> RNS-BGV Ciphertext in NTT domain."""
+        seed_bytes = os_random_bytes(32, rng)
+        noise_key = fresh_key(rng)
+        return self._encrypt_one(sk, slots, seed_bytes, noise_key, 0, seeded)
+
+    def _encrypt_one(
+        self,
+        sk: SecretKey,
+        slots: np.ndarray,
+        seed_bytes: bytes,
+        noise_key: bytes,
+        index: int,
+        seeded: bool = True,
+    ) -> Ciphertext:
+        """Encrypt one slot row with public seed `seed_bytes` and error stream `index` of `noise_key`."""
         p = self.params
         assert slots.shape == (p.N,)
-        if rng is None:
-            seed_int = int.from_bytes(os.urandom(16), "little")
-            rng = np.random.default_rng(seed_int)
 
         poly_t = self.encoder.encode(slots)
         m_centered = _center_mod(poly_t, p.t)
-        e = _sample_discrete_gaussian(rng, (p.N,), p.sigma)
+        e = sample_cbd(noise_key, index, DOMAIN_ENCRYPT_ERROR)
 
-        seed_bytes = bytes(rng.integers(0, 256, size=32, dtype=np.uint8).tobytes())
         c1 = _expand_uniform_ntt(seed_bytes, p.q_primes, p.N)
         c0 = np.empty((p.num_q, p.N), dtype=np.uint64)
 
@@ -318,17 +302,23 @@ class BGVContext:
         """Zero-copy fast encrypt: (B, N) int64 -> (seeds (B, 32) uint8, c0 (B, 3, N) uint32)."""
         slots_arr = np.ascontiguousarray(slots_batch, dtype=np.int64)
         B = slots_arr.shape[0]
-        if rng is None:
-            rng = np.random.default_rng(int.from_bytes(os.urandom(16), "little"))
+        seeds, noise_key = self._draw_batch_randomness(B, rng)
         if self._fast is not None:
-            seeds = rng.integers(0, 256, size=(B, 32), dtype=np.uint8)
-            noise_seed = int(rng.integers(0, (1 << 63) - 1, dtype=np.int64))
-            c0_all, _ = self._fast.encrypt_batch(sk.s_ntt_qp, slots_arr, seeds, noise_seed)
+            c0_all, _ = self._fast.encrypt_batch(sk.s_ntt_qp, slots_arr, seeds, noise_key)
             return seeds, c0_all
-        cts = [self.encrypt(sk, slots_arr[i], rng=rng, seeded=True) for i in range(B)]
-        seeds = np.stack([np.frombuffer(ct.seed, dtype=np.uint8) for ct in cts], axis=0)
+        cts = [
+            self._encrypt_one(sk, slots_arr[i], seeds[i].tobytes(), noise_key, i) for i in range(B)
+        ]
         c0_all = np.stack([ct.c0.astype(np.uint32) for ct in cts], axis=0)
         return seeds, c0_all
+
+    @staticmethod
+    def _draw_batch_randomness(
+        B: int, rng: Optional[np.random.Generator]
+    ) -> Tuple[np.ndarray, bytes]:
+        """Draw (public seeds (B, 32) uint8, secret 32-byte noise key) as two separate OS reads."""
+        seeds = np.frombuffer(os_random_bytes(B * 32, rng), dtype=np.uint8).reshape(B, 32).copy()
+        return seeds, fresh_key(rng)
 
     def quantize_encrypt_wire_seeded(
         self,
@@ -340,9 +330,12 @@ class BGVContext:
         """Fused zero-copy float32 quantize + slot-pack + encrypt + seeded wire pack."""
         x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
         if self._fast is not None:
-            seed_u64 = int.from_bytes(os.urandom(8), "little")
+            # Two separate OS reads: one keys the public seeds on the wire, the other
+            # keys the error stream and never leaves this process.
+            seed_key = fresh_key()
+            noise_key = fresh_key()
             return self._fast.quantize_encrypt_wire_seeded(
-                sk.s_ntt_qp, x_c, int(act_bits), int(half_mode), seed_u64
+                sk.s_ntt_qp, x_c, int(act_bits), int(half_mode), seed_key, noise_key
             )
         from .wire import serialize_seeded_arrays
 
@@ -410,7 +403,7 @@ class BGVContext:
         return np.stack([self.decrypt(sk, ct, signed=True) for ct in cts], axis=0)
 
     def expand_seeds_fast(self, seeds: np.ndarray, primes: Tuple[int, ...]) -> np.ndarray:
-        """Parallel Rust SHAKE-256 seed expansion: (B, 32) uint8 -> (B, len(primes), N) uint32."""
+        """Parallel Rust ChaCha20 seed expansion: (B, 32) uint8 -> (B, len(primes), N) uint32."""
         seeds_c = np.ascontiguousarray(seeds, dtype=np.uint8)
         if self._fast is not None:
             return self._fast.expand_seeds_batch(
@@ -432,13 +425,10 @@ class BGVContext:
         """Batch-encrypt (B, N) int64 slots using Rust Rayon acceleration when available."""
         slots_arr = np.ascontiguousarray(slots_batch, dtype=np.int64)
         B = slots_arr.shape[0]
-        if rng is None:
-            rng = np.random.default_rng(int.from_bytes(os.urandom(16), "little"))
+        seeds, noise_key = self._draw_batch_randomness(B, rng)
 
         if self._fast is not None:
-            seeds = rng.integers(0, 256, size=(B, 32), dtype=np.uint8)
-            noise_seed = int(rng.integers(0, (1 << 63) - 1, dtype=np.int64))
-            c0_all, c1_all = self._fast.encrypt_batch(sk.s_ntt_qp, slots_arr, seeds, noise_seed)
+            c0_all, c1_all = self._fast.encrypt_batch(sk.s_ntt_qp, slots_arr, seeds, noise_key)
             return [
                 Ciphertext(
                     c0=c0_all[i].astype(np.uint64),
@@ -448,7 +438,10 @@ class BGVContext:
                 for i in range(B)
             ]
 
-        return [self.encrypt(sk, slots_arr[i], rng=rng, seeded=seeded) for i in range(B)]
+        return [
+            self._encrypt_one(sk, slots_arr[i], seeds[i].tobytes(), noise_key, i, seeded)
+            for i in range(B)
+        ]
 
     def decrypt_batch(self, sk: SecretKey, cts: List[Ciphertext], signed: bool = True) -> np.ndarray:
         """Batch-decrypt list of Ciphertexts -> (B, N) int64 slots using Rust Rayon."""
